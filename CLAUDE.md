@@ -264,7 +264,9 @@ Synchronous fallback: cloud-chat-assistant, Bedrock
 - **`commit_text("\n")` is not the Enter key**: it inserts a newline *character*, so a shell never
   runs the command. `press_enter()` is a distinct seam method for this reason and delegates to a
   key-event backend even when IBus is active (spec §5.4, "non-text targets"). Never collapse it
-  into `commit`/`type_raw`.
+  into `commit`/`type_raw`. Mechanism: `tests/repros/injector-seam/verify_ibus_injector.py`
+  ("press_enter() delegates to the key-event backend" goes red when it becomes `commit("\n")`,
+  measured 2026-12-10) and `verify_injector_seam.py` (not an alias of `type_text`).
 
 - **The streaming STT path has no offline seam of its own** (#49): while `wyoming_mod.skip_azure()`
   holds (60 s breaker or `SPEECH_FORCE_OFFLINE=1`), `start_listening()` routes a streaming session
@@ -337,6 +339,8 @@ Synchronous fallback: cloud-chat-assistant, Bedrock
   goes red -- it runs the real `main()` on a private bus and counts warnings attributed to the service file.
 - **ydotool stuck keys**: If a ydotool command is interrupted between key-down and key-up, the virtual device retains that key as pressed. The service auto-restarts `ydotoold` to recover. Scripts: `fix-ydotool.sh`, `install-ydotool.sh`.
 - **pw-record ignores SIGTERM**: Must use SIGKILL (`proc.kill()`) to stop PipeWire recorder processes.
+  Mechanism: `tests/repros/rule-mechanisms` check B -- a service function that calls `.terminate()`
+  with no `.kill()` escalation (the `_reap_recorder` shape) is red.
 - **The wake watcher's shutdown warning is the OLD pid, not the new one (#137)**: at `Stopping`, systemd's
   control-group SIGTERM reaches the watcher's `pw-record`, which exits rc=1 within ms (so the gotcha above is
   not universal -- measured on 5/5 restarts of 2026-09-07; why `proc.terminate()` is ignored while systemd's
@@ -361,6 +365,11 @@ Synchronous fallback: cloud-chat-assistant, Bedrock
 - **Public repo**: LAN hostnames/IPs, the HA domain, and the wake-word model name (it's the wake phrase) never enter git -- they live in `~/.config/speech-to-cli/config.json` and the user spellbook overlay. Scan patch history before pushing.
 - **systemctl scope trap**: this file prescribes `systemctl --user` for the voice service — but `systemctl --user is-active <system-unit>` answers `inactive` with **exit 0** for units that live in the system scope (e.g. litrpg-engine on this machine). A confidently wrong answer; check the scope before believing "inactive", and never build a health check or spell on the --user reading of a system unit.
 - **Speech-queue state ownership**: `_speak_token` fences playback cleanup -- a preempted worker must not reset state it no longer owns. Keep the token claims when adding new speech paths.
+  Mechanism: none yet (2026-12-10, #205). Measured: dropping `and self._speak_token is token` from
+  `_speak_worker`'s idle transition leaves cancel-tokens, subtitle-token, tts-prefetch,
+  begin-refused and service-audit all green -- no suite exercises a preempted worker's cleanup.
+  Candidate: a repro that preempts worker A with item B and asserts A's `finally` leaves B's
+  `speaking` alone.
 - **State claims are compare-and-set, not check-then-act** (#167): the dispatcher's gate (`_queue_hold_reason()`)
   and `start_listening()`'s idle check are snapshots of a fence neither path locked, so a dictation could begin
   between the gate check and the dispatcher's `_set_state("speaking")` -- the agent item played over the opening
@@ -382,6 +391,7 @@ Synchronous fallback: cloud-chat-assistant, Bedrock
 - **`addTopChrome` and `affectsInputRegion`**: GNOME 49+ tracks input regions from reactive actors automatically and **rejects** the param. It defaulted to `true` on 46-48, so omitting it is behavior-identical everywhere -- never re-add it.
 - **St renders only ONE box-shadow**: comma-separated shadow lists log `Ignoring excess values` per rule and the extra layers never draw. Keep one shadow per rule and get depth from gradients instead.
 - **`log()` is deprecated in GJS**: use `console.log/warn/error/debug`. Service-absent paths should log at `debug` so a solo-extension install (EGO users with no service) stays quiet.
+  Mechanism: `tests/repros/rule-mechanisms` check A (a bare `log(` in extension.js/prefs.js is red).
 - **`PopupSwitchMenuItem.setToggleState()` FIRES `toggled` on GNOME 50** (it is `this.set({state})`, and the
   item forwards its switch's `notify::state` as `toggled`), so a programmatic sync runs the same handler a
   click does. Syncing a menu switch from the D-Bus reply of the toggle it mirrors is an infinite loop at
@@ -442,7 +452,9 @@ before changing one:
   agents running one suite at once corrupted each other; the failure looked
   exactly like a service regression and nearly got a good commit reverted.
   Scratch is per-PID, and reset/cleanup only ever touch a directory the running
-  process created.
+  process created. Mechanism: `tests/repros/rule-mechanisms` check C (a `/tmp/…` or
+  `/var/tmp/…` path in code of any tracked `tests/` .py/.sh/.js is red; comments are not
+  scanned). The reset/cleanup half has none yet (2026-12-10, #205).
 - **Never JP's live spellbook overlay** (#152). The service merges
   `~/.config/speech-to-cli/spellbook.json` over the repo spells at construction,
   so a harness-built service carried the personal spells (24 loaded, 15 repo).
