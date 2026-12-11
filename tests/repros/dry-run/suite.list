@@ -1,0 +1,3 @@
+# dry-run (#203, lexicon#54): POST /speak, /stop and /skip with "dry_run": true preview and change nothing;
+# /stop with any other body still stops. One process, ephemeral port.
+dry-run: repro_dry_run.py

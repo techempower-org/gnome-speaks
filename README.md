@@ -511,6 +511,32 @@ curl -K ~/.config/gnome-speaks/curl.conf -X POST localhost:7710/speak \
   -d '{"text": "Hello from the queue", "voice": "en-US-JennyNeural"}'
 ```
 
+### Dry run: what a request would do
+
+`POST /speak` and `POST /skip` take `"dry_run": true` in the body (the JSON value `true`, nothing else);
+`POST /stop` takes it as a query flag, `POST /stop?dry_run=1`, because `/stop` is the panic button and never reads
+its body. The request is validated exactly like the real one, so a `400`, `429` or `503` previews itself. Nothing is
+enqueued, flushed, cut, coalesced, skipped, written or created; the answer says what would happen **now** (a real
+request a moment later can see a different queue):
+
+```bash
+curl -K ~/.config/gnome-speaks/curl.conf -X POST localhost:7710/speak -H 'Content-Type: application/json' \
+  -d '{"text": "Build 80 percent", "source": "ci", "coalesce": true, "dry_run": true}'
+# -> {"ok":true,"dry_run":true,"would":{"enqueue":{"position":2,"state":"queued"},"coalesce":[5,6]}}
+curl -K ~/.config/gnome-speaks/curl.conf -X POST 'localhost:7710/stop?dry_run=1'
+# -> {"ok":true,"dry_run":true,"would":{"clear":[5,6],"stop_current":4,"state":"speaking"}}
+```
+
+- `/speak`: `would.enqueue` (`position`, `state`), plus `flush` (ids) and `cut` (the playing id) with `interrupt`,
+  `held` when the user is busy, and `coalesce` (your source's waiting ids) with `coalesce`/`kind`. An `output_file`
+  is resolved and its name checked (`400` if it escapes `out/`), but the directory is not created or checked, so the
+  real request's `503` for a symlinked or foreign `out/` is not previewed.
+- `/skip`: `would.skip`, the id that would be skipped, or `null` (with `{"id": N}`, only if `N` is playing).
+- `/stop?dry_run=1`: `would.clear` (waiting ids), `would.stop_current` and `would.state`. Any body on `/stop`,
+  including `{"dry_run": true}`, is ignored: the stop happens, as it always has.
+- The snapshot is one instant (both queue locks held): an item is never shown as both waiting and playing; one being
+  claimed at that instant shows as neither.
+
 ### Coalescing: "only my latest matters"
 
 With several agents narrating at once, a deep FIFO guarantees you hear **stale**

@@ -4937,6 +4937,26 @@ class GnomeSpeaksService:
             self._cancels.cancel(self._queue_token)
             return current.id
 
+    def preview_queue(self, source=None):
+        """A read-only snapshot for the HTTP dry runs (lexicon#54 no_dry_run, gnome-speaks#203): the id of the item
+        playing (or None), the ids waiting in order, and those of `source`. Changes nothing.
+
+        One instant, both locks held (xreview r1 on #210): _queue_current_lock, then the Queue's mutex inside it.
+        Nothing takes them the other way round (the dispatcher's get() releases the mutex before it claims under
+        _queue_current_lock, and its hand-back takes the mutex after releasing that lock), so this order cannot
+        deadlock. An item can never show as both waiting and playing; one the dispatcher is claiming at that
+        instant (off the queue, not yet current) shows as neither. A real request a moment later can see a
+        different queue; the preview is what would happen NOW."""
+        with self._queue_current_lock:
+            current = self._queue_current.id if self._queue_current is not None else None
+            with self._tts_queue.mutex:
+                waiting = [(item.id, item.source) for item in self._tts_queue.queue]
+        return {"current": current,
+                "waiting": [i for i, _s in waiting],
+                "source_waiting": [i for i, s in waiting if source is not None and s == source],
+                "capacity_left": (self._tts_queue.maxsize - len(waiting)
+                                  if self._tts_queue.maxsize > 0 else None)}
+
     def _spell_speak(self, text, voice=None):
         """Spell replies ride the speech queue — same ordering/preemption
         contract as agent speech; a chatty spell can't stomp dictation."""
@@ -6815,6 +6835,19 @@ def _confine_output_file(requested):
     return resolved, None, None
 
 
+def _preview_output_file(requested):
+    """_confine_output_file for a dry run: the same name check and the same 400 for a name that escapes, resolved
+    against _output_dir() without creating, tightening or checking the directory (that is the real path's job, and
+    its 503s are not previewed). Returns (path, None, None) or (None, 400, words)."""
+    if not isinstance(requested, str) or not requested.strip() or "\0" in requested:
+        return None, 400, "'output_file' must be a non-empty file name"
+    root = os.path.realpath(_output_dir())
+    resolved = os.path.realpath(os.path.join(root, requested))
+    if os.path.commonpath([root, resolved]) != root or resolved == root:
+        return None, 400, ("'output_file' must name a file inside %s" % root)
+    return resolved, None, None
+
+
 class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
     """Lightweight REST handler exposing TTS control to localhost callers."""
 
@@ -7092,6 +7125,12 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     # -- Request body parsing ----------------------------------------------
 
+    def _query_dry_run(self):
+        """True only for `?dry_run=1` or `?dry_run=true` in the request line (POST /stop?dry_run=1). Reads no body."""
+        from urllib.parse import urlparse, parse_qs
+        vals = parse_qs(urlparse(self.path).query).get("dry_run", [])
+        return len(vals) == 1 and vals[0].lower() in ("1", "true")
+
     def _read_json_body(self):
         """Read and parse JSON request body. Returns dict or None on error.
 
@@ -7143,10 +7182,13 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
         quality = body.get("quality") if body.get("quality") in ("fast", "hd") else None
         voice = body.get("voice") or None
         output_file = body.get("output_file") or None
+        dry = body.get("dry_run") is True
         if output_file is not None:
             # Confined to one cache directory (#186): a caller names a file,
-            # never a place on disk.
-            output_file, status, bad = _confine_output_file(output_file)
+            # never a place on disk. A dry run resolves the name the same way but
+            # creates and tightens nothing (xreview r1 on #210).
+            output_file, status, bad = (_preview_output_file(output_file) if dry
+                                        else _confine_output_file(output_file))
             if bad:
                 self._send_error_json(status, bad)
                 return
@@ -7168,6 +7210,38 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
         if coalesce and not source:
             self._send_error_json(
                 400, "'coalesce'/'kind' requires a 'source' key")
+            return
+
+        if dry:
+            # Preview (gnome-speaks#203): the same validation and refusals (400/503/429) as the real request, then
+            # what it WOULD do. Nothing is enqueued, flushed, cut or coalesced, and nothing is written or created
+            # on disk: an output_file is resolved by _preview_output_file, which does not prepare the directory,
+            # so the real path's directory-state refusals (a symlinked or foreign out/: 503) are not previewed.
+            peek = svc.preview_queue(source if coalesce else None)
+            flush = list(peek["waiting"]) if body.get("interrupt") else []
+            cut = peek["current"] if body.get("interrupt") else None
+            coalesced = [] if body.get("interrupt") else peek["source_waiting"]
+            ahead = len(peek["waiting"]) - len(flush) - len(coalesced) + (
+                1 if peek["current"] is not None and cut is None else 0)
+            if peek["capacity_left"] is not None and peek["capacity_left"] + len(flush) + len(coalesced) <= 0:
+                self._send_error_json(429, "queue full")
+                return
+            would = {"enqueue": {"position": ahead,
+                                 "state": "speaking" if ahead == 0 and (
+                                     cut is not None or svc.current_state == "idle") else "queued"}}
+            if body.get("interrupt"):
+                would["flush"] = flush
+                would["cut"] = cut
+                if svc._user_speech_active.is_set():
+                    would["held"] = "user speech"
+                elif svc.current_state in ("listening", "processing"):
+                    would["held"] = svc.current_state
+            if coalesce:
+                would["coalesce"] = coalesced
+            resp = {"ok": True, "dry_run": True, "would": would}
+            if output_file is not None:
+                resp["output_file"] = output_file
+            self._send_json(resp)
             return
 
         # interrupt: true — flush everything and speak now (panic + speak).
@@ -7244,6 +7318,14 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_stop(self):
         svc = self.service
+        if self._query_dry_run():
+            # The dry run is a QUERY flag here, never a body (xreview r1 on #210): /stop is the panic button and
+            # still never reads its body, so no slow, withheld or malformed body can delay or refuse a stop.
+            peek = svc.preview_queue()
+            self._send_json({"ok": True, "dry_run": True,
+                             "would": {"clear": peek["waiting"], "stop_current": peek["current"],
+                                       "state": svc.current_state}})
+            return
         cleared = svc._drain_tts_queue()
         svc.stop(drain_queue=False)
         self._send_json({"ok": True, "state": "idle", "cleared": cleared})
@@ -7265,6 +7347,11 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_error_json(400, "'id' must be an integer")
                 return
+        if body.get("dry_run") is True:
+            current = self.service.preview_queue()["current"]
+            would = current if current is not None and (item_id is None or item_id == current) else None
+            self._send_json({"ok": True, "dry_run": True, "would": {"skip": would}})
+            return
         self._send_json({"ok": True,
                          "skipped": self.service.skip_current(item_id)})
 
