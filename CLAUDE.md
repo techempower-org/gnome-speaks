@@ -79,7 +79,11 @@ unspoken backlog so agents never narrate stale status), `/skip` (optional
 `/resume`, `/cast` (text seam into the spellbook — same matcher/executor as spoken
 casts, but admitted like `/speak` (JP, 2026-10-04): master switch, call mute, quiet
 hours → 503 via `_agent_seam_refusal()`, the one verdict both seams read),
-`/respeak` (`{"id":N}`; omit id = last spoken line), `GET /status` (carries
+`/respeak` (`{"id":N}`; omit id = last spoken line), `/talk` (#196: D-Bus `Talk` over
+HTTP, `{"text", "listen": {"seconds", "silence_timeout"}, "source"}` → `{"heard", "reply",
+"ms"}`, heard false = silence; blocks for the exchange; admitted like `/speak` (503); 409
+while another Talk runs; waits for the queue to play out and claims idle→speaking, never
+`stop()`s; still Azure full-duplex only, `tests/repros/http-talk`), `GET /status` (carries
 `extension`, see the master-switch gotcha), `/queue` (pending + `source` +
 per-item outcomes: done/canceled/interrupted/error/suppressed),
 `/voices`, `/chronicle` (`?limit&q&kind=you|spoken`, oldest-first),
