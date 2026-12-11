@@ -218,6 +218,13 @@ LOOP_ERROR_CAP = 3
 # toast (#173). Never a hot retry: every retry is preceded by a wait.
 LOOP_RESTART_RETRIES = 3
 LOOP_RESTART_WAIT_SECONDS = 10.0
+# POST /talk queues behind current speech, never interrupts (#196): it waits
+# at most this long for the queue to play out and the state to go idle, then
+# answers 503 having said nothing.
+TALK_QUEUE_WAIT_SECONDS = 60.0
+# POST /talk "listen" bounds: a caller value outside them is a 400, not a clamp.
+TALK_MAX_LISTEN_SECONDS = 600
+TALK_MAX_SILENCE_TIMEOUT = 30.0
 
 # ---------------------------------------------------------------------------
 # DBus introspection XML
@@ -2571,6 +2578,9 @@ class GnomeSpeaksService:
         # Talk (full-duplex TTS+STT) state
         self._talk_thread = None
         self._talk_lock = threading.Lock()
+        # POST /talk: one conversation at a time (#196). Separate from
+        # _talk_lock, which stop() takes, so the queue wait never blocks a stop.
+        self._talk_seam_lock = threading.Lock()
 
         # STT mode selection (auto, streaming, whisper, vad, fixed)
         self._stt_mode = "auto"
@@ -5341,10 +5351,12 @@ class GnomeSpeaksService:
         # the speech queue for the whole call (user outranks agents).
         self._hold_user_speech()
         try:
+            # Outside _talk_lock: stop() takes that lock to join _talk_thread,
+            # and threading.Lock is not reentrant -- calling it from inside
+            # the `with` deadlocked a Talk that arrived while anything spoke.
+            if self.current_state not in ("idle",):
+                self.stop(drain_queue=False)
             with self._talk_lock:
-                if self.current_state not in ("idle",):
-                    self.stop(drain_queue=False)
-
                 missing = _speech_ready(need_azure=True)
                 if missing:
                     GLib.idle_add(self._emit_error, missing)
@@ -5379,14 +5391,20 @@ class GnomeSpeaksService:
         finally:
             self._release_user_speech()
 
-    def _talk_worker(self, text, result_holder, done_event, token=None):
-        """Background thread: full-duplex TTS+STT via speech_tts.talk_fullduplex()."""
+    def _talk_worker(self, text, result_holder, done_event, token=None,
+                     seconds=None, silence_timeout=None, source="talk"):
+        """Background thread: full-duplex TTS+STT via speech_tts.talk_fullduplex().
+
+        result_holder["reply"] keeps the D-Bus contract (reply text, "" when
+        cancelled, "error: ..." on failure); "error" and "cancelled" carry the
+        same verdicts as fields for POST /talk (#196)."""
         if token is None:
             token = self._cancels.issue("talk")
         started = self._cancels.begin(token)
         try:
             if not started:
                 result_holder["reply"] = ""
+                result_holder["cancelled"] = True
                 return
             # Show text being spoken as live subtitle on badge
             GLib.idle_add(self._emit_partial_transcription, text)
@@ -5404,13 +5422,16 @@ class GnomeSpeaksService:
 
             # The Talk() path bypasses the queue, so log the spoken side here too
             # (JP 2026-11-11 10:38: his replies were in the chronicle, the questions were not).
-            _chronicle_append("spoken", text, voice=self._voice_quality, source="talk")
+            _chronicle_append("spoken", text, voice=self._voice_quality,
+                              source=source or "talk")
             result = speech_tts.talk_fullduplex(
                 text, quality=self._voice_quality,
                 # The library default of 30 s counts from the start of the question, so a
                 # 15 s question + an 8 s pause left JP cut off mid-sentence (2026-11-11 10:41,
                 # 'gnome should listen for longer if i am in the middle of talking').
-                seconds=int(CONFIG.get("talk_max_seconds", 120)),
+                seconds=int(seconds or CONFIG.get("talk_max_seconds", 120)),
+                # None = the library's talk_silence_timeout (POST /talk may override).
+                silence_timeout=silence_timeout,
                 audio_level_cb=self._tts_level_cb,
                 partial_cb=lambda t: GLib.idle_add(self._emit_partial_transcription, t),
             )
@@ -5422,10 +5443,12 @@ class GnomeSpeaksService:
             if result.get("error"):
                 GLib.idle_add(self._emit_error, result["error"])
                 result_holder["reply"] = f"error: {result['error']}"
+                result_holder["error"] = str(result["error"])
             elif result.get("cancelled") or token.cancelled:
                 # token.cancelled outranks the library's verdict: a worker that
                 # started after this one may already have taken the wire down.
                 result_holder["reply"] = ""
+                result_holder["cancelled"] = True
             else:
                 user_reply = result.get("text", "")
                 result_holder["reply"] = user_reply
@@ -5435,11 +5458,120 @@ class GnomeSpeaksService:
             log.exception("Talk failed: %s", exc)
             GLib.idle_add(self._emit_error, f"Talk failed: {exc}")
             result_holder["reply"] = f"error: {exc}"
+            result_holder["error"] = f"Talk failed: {exc}"
         finally:
             self._cancels.retire(token)
             self._set_state("idle")
             _schedule_warmup()
             done_event.set()
+
+    def talk_seam(self, text, seconds=None, silence_timeout=None, source=None,
+                  wait_seconds=None):
+        """POST /talk (#196): ask one question out loud, return the reply.
+
+        Returns (http_status, payload). The exchange is D-Bus Talk's own
+        (_talk_worker), admitted as an AGENT seam:
+
+        * one conversation at a time: another Talk (HTTP or D-Bus) -> 409;
+        * never interrupts: talk() stop()s whatever is running; this waits for
+          the speech queue to play out and the state to go idle, then claims
+          idle -> speaking under the dispatcher's claim lock (#167), so neither
+          a queued item nor a dictation lands between the check and the claim.
+          Not quiet within wait_seconds -> 503, nothing spoken;
+        * master switch, call mute, quiet hours -> 503, read at the door and
+          again at the claim (a window may open during the wait);
+        * a stop() or user preemption while it waits or talks cancels its
+          token: heard false, cancelled true.
+
+        No lock is held across the wait or the exchange: stop() takes
+        _talk_lock to join _talk_thread, and a minute-long wait under it would
+        stall every panic stop for that long.
+        """
+        t0 = time.monotonic()
+        missing = _speech_ready(need_azure=True) or self._agent_seam_refusal()
+        if missing:
+            return 503, {"ok": False, "error": missing}
+        if not self._talk_seam_lock.acquire(blocking=False):
+            return 409, {"ok": False, "error": "busy: another Talk is running"}
+        try:
+            if self._talk_lock.locked():   # a D-Bus Talk is mid-exchange
+                return 409, {"ok": False, "error": "busy: another Talk is running"}
+            return self._talk_seam_claimed(
+                text.strip(), seconds, silence_timeout, source or "talk", t0,
+                TALK_QUEUE_WAIT_SECONDS if wait_seconds is None else wait_seconds)
+        finally:
+            self._talk_seam_lock.release()
+
+    def _talk_seam_claimed(self, text, seconds, silence_timeout, source, t0,
+                           wait_seconds):
+        """talk_seam() past the one-conversation gate: wait, claim, talk."""
+        def ms():
+            return int((time.monotonic() - t0) * 1000)
+
+        def unheard(**extra):
+            return 200, dict({"ok": True, "heard": False, "reply": "",
+                              "ms": ms()}, **extra)
+
+        token = self._cancels.issue("talk")
+        handed = held = False
+        try:
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                if token.cancelled:
+                    return unheard(cancelled=True)
+                if time.monotonic() >= deadline:
+                    return 503, {"ok": False, "error":
+                                 "busy: speech did not go quiet within %gs"
+                                 % wait_seconds}
+                if self._speech_queue_quiet() and self.current_state == "idle":
+                    # Hold first: the dispatcher re-reads the hold under
+                    # _queue_current_lock before it claims, so once both are
+                    # ours no queued item can start under this exchange.
+                    self._hold_user_speech()
+                    held = True
+                    with self._queue_current_lock:
+                        claimed = (self._queue_current is None
+                                   and self._set_state_if(
+                                       "speaking", expected=("idle",)))
+                    if claimed:
+                        break
+                    self._release_user_speech()
+                    held = False
+                time.sleep(0.1)
+            refused = self._agent_seam_refusal()
+            if refused or token.cancelled:
+                self._set_state("idle")
+                if refused:
+                    return 503, {"ok": False, "error": refused}
+                return unheard(cancelled=True)
+            self._speak_token = token
+            self._stop_event.clear()
+            result_holder = {"reply": "", "error": None, "cancelled": False}
+            done_event = threading.Event()
+            worker = threading.Thread(
+                target=self._talk_worker,
+                args=(text, result_holder, done_event, token),
+                kwargs={"seconds": seconds, "silence_timeout": silence_timeout,
+                        "source": source},
+                daemon=True, name="talk-http")
+            with self._talk_lock:
+                self._talk_thread = worker
+            handed = True          # the worker retires the token from here on
+            worker.start()
+            done_event.wait()
+            if result_holder["error"]:
+                return 502, {"ok": False, "error": result_holder["error"],
+                             "ms": ms()}
+            if result_holder["cancelled"]:
+                return unheard(cancelled=True)
+            reply = (result_holder["reply"] or "").strip()
+            return 200, {"ok": True, "heard": bool(reply), "reply": reply,
+                         "ms": ms()}
+        finally:
+            if not handed:
+                self._cancels.retire(token)
+            if held:
+                self._release_user_speech()
 
     def set_language(self, language):
         """Change the STT language at runtime.
@@ -7087,6 +7219,8 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._handle_cast()
         elif path == "/respeak":
             self._handle_respeak()
+        elif path == "/talk":
+            self._handle_talk()
         else:
             self._send_error_json(404, f"Unknown endpoint: {path}")
 
@@ -7290,6 +7424,56 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
             return
         handled = self.service._try_cast(text)
         self._send_json({"ok": True, "handled": handled})
+
+    def _handle_talk(self):
+        """POST /talk (#196): Talk(text) -> reply over the loopback API.
+
+        Body: {"text": ..., "listen": {"seconds": N, "silence_timeout": S},
+        "source": ...}; listen and source are optional. Answer:
+        {"ok": true, "heard": bool, "reply": str, "ms": N} -- heard false is
+        silence or noise only (and, with "cancelled": true, a stop). Blocks
+        for the whole exchange; this server is threaded. 409 while another
+        Talk runs; 503 refused (quiet hours, call, master switch, no Azure
+        key) or the queue never went quiet; 502 the exchange itself failed.
+        """
+        body = self._read_json_body()
+        if body is None:
+            return
+        text = body.get("text", "")
+        if not isinstance(text, str) or not text.strip():
+            self._send_error_json(400, "Missing or empty 'text' field")
+            return
+        listen = body.get("listen")
+        if listen is None:
+            listen = {}
+        if not isinstance(listen, dict):
+            self._send_error_json(400, "'listen' must be an object")
+            return
+
+        def number(key, low, high):
+            v = listen.get(key)
+            if v is None:
+                return None, None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not low < v <= high:
+                return None, f"'listen.{key}' must be a number in ({low:g}, {high:g}]"
+            return v, None
+
+        seconds, bad = number("seconds", 0, TALK_MAX_LISTEN_SECONDS)
+        if bad is None:
+            silence_timeout, bad = number("silence_timeout", 0,
+                                          TALK_MAX_SILENCE_TIMEOUT)
+        if bad:
+            self._send_error_json(400, bad)
+            return
+        if seconds is not None:
+            seconds = max(1, int(round(seconds)))
+        source = body.get("source") or None
+        if source is not None:
+            source = str(source)[:64]  # bound the key; it lands in the chronicle
+        status, payload = self.service.talk_seam(
+            text, seconds=seconds, silence_timeout=silence_timeout,
+            source=source)
+        self._send_json(payload, status=status)
 
     def _handle_queue(self):
         svc = self.service
