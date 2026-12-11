@@ -1,0 +1,6 @@
+# http-talk (#196): POST /talk = D-Bus Talk(text) -> reply over the loopback
+# API. 400s, heard/reply/ms, listen params reach the library, 409 for a second
+# conversation, waits behind (never cuts off) queued speech, 503 for the agent
+# gates and a queue that never goes quiet, stop -> cancelled, and D-Bus talk()
+# no longer deadlocks when it arrives mid-speech. One process, ephemeral port.
+talk: repro_http_talk.py
