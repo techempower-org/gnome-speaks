@@ -1,0 +1,3 @@
+# talk-listening (#194): the badge reads "listening" while Talk() records the
+# reply, and the state is a D-Bus property. talk_fullduplex is faked.
+talk: repro_talk_listening.py
