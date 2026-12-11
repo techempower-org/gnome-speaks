@@ -4937,6 +4937,21 @@ class GnomeSpeaksService:
             self._cancels.cancel(self._queue_token)
             return current.id
 
+    def preview_queue(self, source=None):
+        """A read-only snapshot for the HTTP dry runs (lexicon#54 no_dry_run, gnome-speaks#203): the id of the item
+        playing (or None), the ids waiting in order, and those of `source`. Changes nothing: the waiting items are
+        read under the Queue's own mutex, as GET /queue does, and the current item under _queue_current_lock.
+        A real request a moment later can see a different queue; the preview is what would happen NOW."""
+        with self._tts_queue.mutex:
+            waiting = [(item.id, item.source) for item in self._tts_queue.queue]
+        with self._queue_current_lock:
+            current = self._queue_current.id if self._queue_current is not None else None
+        return {"current": current,
+                "waiting": [i for i, _s in waiting],
+                "source_waiting": [i for i, s in waiting if source is not None and s == source],
+                "capacity_left": (self._tts_queue.maxsize - len(waiting)
+                                  if self._tts_queue.maxsize > 0 else None)}
+
     def _spell_speak(self, text, voice=None):
         """Spell replies ride the speech queue — same ordering/preemption
         contract as agent speech; a chatty spell can't stomp dictation."""
@@ -7092,6 +7107,28 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     # -- Request body parsing ----------------------------------------------
 
+    _DRY_RUN_BODY_MAX = 4096
+
+    def _body_asks_dry_run(self):
+        """True only for a body that is a JSON object with "dry_run": true. For /stop, the panic button: no body,
+        a malformed one, or one past _DRY_RUN_BODY_MAX all answer False, so the stop happens exactly as before
+        (a bad body never refuses a stop). The body is read either way, so the connection stays in step."""
+        try:
+            n = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return False
+        if n <= 0:
+            return False
+        raw = self.rfile.read(min(n, self._DRY_RUN_BODY_MAX))
+        if n > self._DRY_RUN_BODY_MAX:
+            self.close_connection = True   # the rest stays unread: do not reuse this connection
+            return False
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return isinstance(body, dict) and body.get("dry_run") is True
+
     def _read_json_body(self):
         """Read and parse JSON request body. Returns dict or None on error.
 
@@ -7170,6 +7207,38 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
                 400, "'coalesce'/'kind' requires a 'source' key")
             return
 
+        if body.get("dry_run") is True:
+            # Preview (gnome-speaks#203): the same validation and the same refusals (400/503/429) as the real
+            # request, then what it WOULD do, with nothing enqueued, flushed, cut or coalesced. One side effect is
+            # shared with the real path: a named output_file is confined through _confine_output_file, which may
+            # create the 0700 output directory; no audio file is written.
+            peek = svc.preview_queue(source if coalesce else None)
+            flush = list(peek["waiting"]) if body.get("interrupt") else []
+            cut = peek["current"] if body.get("interrupt") else None
+            coalesced = [] if body.get("interrupt") else peek["source_waiting"]
+            ahead = len(peek["waiting"]) - len(flush) - len(coalesced) + (
+                1 if peek["current"] is not None and cut is None else 0)
+            if peek["capacity_left"] is not None and peek["capacity_left"] + len(flush) + len(coalesced) <= 0:
+                self._send_error_json(429, "queue full")
+                return
+            would = {"enqueue": {"position": ahead,
+                                 "state": "speaking" if ahead == 0 and (
+                                     cut is not None or svc.current_state == "idle") else "queued"}}
+            if body.get("interrupt"):
+                would["flush"] = flush
+                would["cut"] = cut
+                if svc._user_speech_active.is_set():
+                    would["held"] = "user speech"
+                elif svc.current_state in ("listening", "processing"):
+                    would["held"] = svc.current_state
+            if coalesce:
+                would["coalesce"] = coalesced
+            resp = {"ok": True, "dry_run": True, "would": would}
+            if output_file is not None:
+                resp["output_file"] = output_file
+            self._send_json(resp)
+            return
+
         # interrupt: true — flush everything and speak now (panic + speak).
         # flushed reports the blast radius: this deletes OTHER callers'
         # queued speech (Android hides this ability entirely; we expose it
@@ -7244,6 +7313,12 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_stop(self):
         svc = self.service
+        if self._body_asks_dry_run():
+            peek = svc.preview_queue()
+            self._send_json({"ok": True, "dry_run": True,
+                             "would": {"clear": peek["waiting"], "stop_current": peek["current"],
+                                       "state": svc.current_state}})
+            return
         cleared = svc._drain_tts_queue()
         svc.stop(drain_queue=False)
         self._send_json({"ok": True, "state": "idle", "cleared": cleared})
@@ -7265,6 +7340,11 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 self._send_error_json(400, "'id' must be an integer")
                 return
+        if body.get("dry_run") is True:
+            current = self.service.preview_queue()["current"]
+            would = current if current is not None and (item_id is None or item_id == current) else None
+            self._send_json({"ok": True, "dry_run": True, "would": {"skip": would}})
+            return
         self._send_json({"ok": True,
                          "skipped": self.service.skip_current(item_id)})
 

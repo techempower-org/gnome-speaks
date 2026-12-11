@@ -511,6 +511,26 @@ curl -K ~/.config/gnome-speaks/curl.conf -X POST localhost:7710/speak \
   -d '{"text": "Hello from the queue", "voice": "en-US-JennyNeural"}'
 ```
 
+### Dry run: what a request would do
+
+`POST /speak`, `POST /skip` and `POST /stop` take `"dry_run": true` (the JSON value `true`, nothing else). The
+request is validated exactly like the real one, so a `400`, `429` or `503` previews itself. Nothing is enqueued,
+flushed, cut, coalesced or skipped; the answer says what would happen **now** (a real request a moment later can
+see a different queue):
+
+```bash
+curl -K ~/.config/gnome-speaks/curl.conf -X POST localhost:7710/speak -H 'Content-Type: application/json' \
+  -d '{"text": "Build 80 percent", "source": "ci", "coalesce": true, "dry_run": true}'
+# -> {"ok":true,"dry_run":true,"would":{"enqueue":{"position":2,"state":"queued"},"coalesce":[5,6]}}
+```
+
+- `/speak`: `would.enqueue` (`position`, `state`), plus `flush` (ids) and `cut` (the playing id) with `interrupt`,
+  `held` when the user is busy, and `coalesce` (your source's waiting ids) with `coalesce`/`kind`. A named
+  `output_file` is confined as usual, which may create the `0700` `out/` directory; no audio is written.
+- `/skip`: `would.skip`, the id that would be skipped, or `null` (with `{"id": N}`, only if `N` is playing).
+- `/stop`: `would.clear` (waiting ids), `would.stop_current` and `would.state`. `/stop` is the panic button: no
+  body, a malformed body, or anything but `"dry_run": true` stops exactly as before. A bad body never refuses a stop.
+
 ### Coalescing: "only my latest matters"
 
 With several agents narrating at once, a deep FIFO guarantees you hear **stale**
