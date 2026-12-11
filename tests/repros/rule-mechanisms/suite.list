@@ -1,0 +1,5 @@
+# Static, no service import: three CLAUDE.md rules checked from source (#205).
+# A bare log( in extension.js/prefs.js; B terminate() with no kill() escalation
+# in the service (pw-record ignores SIGTERM); C a fixed /tmp or /var/tmp path in
+# test code. Each detector proves it sees a planted violation first (exit 2).
+verify_static_rules.py
