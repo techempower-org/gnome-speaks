@@ -140,6 +140,8 @@ Second bus name when `spiel_provider` is enabled: `org.gnome.Speaks.Speech.Provi
 
 Signals: `StateChanged`, `TranscriptionReady`, `PartialTranscription`, `SubtitleUpdate`, `AudioLevel`, `Error`
 
+Property: `State` (s, read) = what `GetState` answers; every `StateChanged` is mirrored as `PropertiesChanged` (#194). `Talk()` reads `speaking` while the question plays and `listening` from the end of playback until the reply returns -- the library has no end-of-playback callback, so `_watch_talk_listening` watches speech-to-cli's `state._last_tts_end` stamp. A badge tap in that window (`StopListening`) stops the exchange, as it did when the window read `speaking`. `tests/repros/talk-listening`.
+
 Test from CLI:
 ```bash
 dbus-send --session --dest=org.gnome.Speaks --print-reply /org/gnome/Speaks org.gnome.Speaks.GetState

@@ -326,6 +326,7 @@ INTROSPECTION_XML = """
       <arg direction="in" type="x" name="id"/>
       <arg direction="out" type="b" name="success"/>
     </method>
+    <property name="State" type="s" access="read"/>
     <signal name="StateChanged">
       <arg type="s" name="state"/>
     </signal>
@@ -2648,6 +2649,9 @@ class GnomeSpeaksService:
         # Playback ownership token: each playback claims a fresh object();
         # a preempted worker's cleanup must not reset state it no longer owns.
         self._speak_token = None
+        # The Talk() exchange whose reply window currently owns "listening"
+        # (#194); None outside that window. See _watch_talk_listening.
+        self._talk_listen_token = None
         # Terminal outcome per queue item (done/canceled/interrupted/error),
         # exposed on GET /queue so the /speak id isn't write-only. Exactly one
         # terminal outcome per item (Android-style invariant).
@@ -2898,6 +2902,16 @@ class GnomeSpeaksService:
                 None, OBJECT_PATH, INTERFACE_NAME,
                 "StateChanged",
                 GLib.Variant("(s)", (state_str,)),
+            )
+            # The same state as a readable property (#194): a mirror that
+            # binds properties (a page, a status bar) gets it without polling
+            # GetState.
+            self._connection.emit_signal(
+                None, OBJECT_PATH, "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", (
+                    INTERFACE_NAME, {"State": GLib.Variant("s", state_str)},
+                    [])),
             )
         return False
 
@@ -4362,6 +4376,13 @@ class GnomeSpeaksService:
         """Stop recording but keep accumulated text. Returns transcription."""
         if self.current_state != "listening":
             return ""
+        if self._talk_owns_listening():
+            # A Talk() reply window (#194). talk_fullduplex has no
+            # finish-early seam, so the badge tap does what it did when this
+            # window still read "speaking": stop the exchange. The agent
+            # backlog survives (user preemption, like talk() itself).
+            self.stop(drain_queue=False)
+            return ""
 
         # Signal our sender to stop (NOT state._cancel_event — that would kill the WS too)
         self._stop_event.set()
@@ -5379,11 +5400,38 @@ class GnomeSpeaksService:
         finally:
             self._release_user_speech()
 
+    def _talk_owns_listening(self):
+        """True while a live Talk() exchange owns the "listening" state."""
+        token = self._talk_listen_token
+        return token is not None and not token.cancelled
+
+    def _watch_talk_listening(self, token, tts_end_before, done):
+        """Switch the badge to "listening" when Talk()'s question ends (#194).
+
+        talk_fullduplex() records from the start, but until this the state
+        read "speaking" for the whole call, so JP could not tell when the
+        service was waiting for his answer. The library has no callback for
+        the end of playback; it stamps state._last_tts_end (monotonic) at that
+        moment and at no other point in the call, so a change of that stamp
+        is the instrument. An older speech-to-cli without the stamp: never
+        fires, the badge keeps reading "speaking" (the pre-#194 behaviour).
+        """
+        while not done.wait(0.1):
+            if getattr(state, "_last_tts_end", tts_end_before) == tts_end_before:
+                continue
+            if token.cancelled or self._speak_token is not token:
+                return
+            self._talk_listen_token = token
+            self._set_state_if("listening", expected=("speaking",))
+            return
+
     def _talk_worker(self, text, result_holder, done_event, token=None):
         """Background thread: full-duplex TTS+STT via speech_tts.talk_fullduplex()."""
         if token is None:
             token = self._cancels.issue("talk")
         started = self._cancels.begin(token)
+        watch_done = threading.Event()
+        watcher = None
         try:
             if not started:
                 result_holder["reply"] = ""
@@ -5405,6 +5453,12 @@ class GnomeSpeaksService:
             # The Talk() path bypasses the queue, so log the spoken side here too
             # (JP 2026-11-11 10:38: his replies were in the chronicle, the questions were not).
             _chronicle_append("spoken", text, voice=self._voice_quality, source="talk")
+            watcher = threading.Thread(
+                target=self._watch_talk_listening,
+                args=(token, getattr(state, "_last_tts_end", None), watch_done),
+                daemon=True,
+            )
+            watcher.start()
             result = speech_tts.talk_fullduplex(
                 text, quality=self._voice_quality,
                 # The library default of 30 s counts from the start of the question, so a
@@ -5436,6 +5490,12 @@ class GnomeSpeaksService:
             GLib.idle_add(self._emit_error, f"Talk failed: {exc}")
             result_holder["reply"] = f"error: {exc}"
         finally:
+            # The watcher ends before idle, so it can never claim "listening"
+            # after this exchange has given the state back.
+            watch_done.set()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
+            self._talk_listen_token = None
             self._cancels.retire(token)
             self._set_state("idle")
             _schedule_warmup()
@@ -5466,7 +5526,7 @@ class GnomeSpeaksService:
         log.info("Conversation mode: %s", not current)
         # If currently listening, restart so live_typing is recalculated.
         # Signal stop non-blocking, then poll for idle before restarting.
-        if self.current_state == "listening":
+        if self.current_state == "listening" and not self._talk_owns_listening():
             log.info("Restarting listen for conversation mode change")
             self._stop_event.set()
             # Same authority as a stop: the in-flight utterance is being
@@ -7510,6 +7570,13 @@ class DBusHandler:
                 )
         self._pool.submit(_worker)
 
+    def handle_get_property(self, connection, sender, object_path,
+                            interface_name, property_name):
+        """GDBus property getter. State = what GetState answers (#194)."""
+        if property_name == "State":
+            return GLib.Variant("s", self.service.current_state)
+        return None
+
     def handle_method_call(self, connection, sender, object_path, interface_name,
                            method_name, parameters, invocation):
         """GDBus method call handler."""
@@ -7746,7 +7813,7 @@ def on_bus_acquired(connection, name, service, handler):
         OBJECT_PATH,
         interface_info,
         handler.handle_method_call,
-        None,  # get_property
+        handler.handle_get_property,
         None,  # set_property
     )
 
