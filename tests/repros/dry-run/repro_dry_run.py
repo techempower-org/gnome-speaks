@@ -9,8 +9,11 @@ what the request WOULD do and change nothing.
   D3  /speak dry_run + coalesce: would.coalesce lists exactly the source's waiting ids; none is dropped
   D4  /speak dry_run validates like the real request: empty text -> 400, coalesce without source -> 400
   D5  /skip dry_run: would.skip is the playing id; with another id it is null; nothing is skipped
-  D6  /stop dry_run: would.clear lists the waiting ids and would.stop_current the playing one; nothing is cleared
-  D7  /stop is the panic button: a malformed body, a non-object body and "dry_run": "yes" all STOP (never refused)
+  D6  /stop?dry_run=1 (a QUERY flag): would.clear lists the waiting ids and would.stop_current the playing one;
+      nothing is cleared
+  D7  /stop is the panic button and never reads its body: a malformed body, a non-object, "dry_run": "yes",
+      even {"dry_run": true} in the BODY, and a Content-Length whose body never arrives all STOP at once
+  D9  /speak dry_run with output_file creates and tightens nothing on disk; a name escaping out/ is still a 400
   D8  positive controls: the same requests without dry_run do enqueue, skip and clear
 
 Hermetic: an ephemeral port (asserted != 7710), no live service, the shared harness's isolated config and scratch.
@@ -119,7 +122,7 @@ def main():
     check("D5 other id -> null", r and r["would"]["skip"] is None, f"{r}")
     check("D5 nothing skipped", svc.preview_queue() == before, f"{svc.preview_queue()}")
 
-    s, r = post("/stop", {"dry_run": True})
+    s, r = post("/stop?dry_run=1")
     check("D6 would clear", r and r["would"]["clear"] == waiting and r["would"]["stop_current"] == cur, f"{r}")
     check("D6 nothing cleared", svc.preview_queue() == before, f"{svc.preview_queue()}")
     played_out = harness.wait_for(lambda: any(e[0] == "end" and e[1] == "A1" for e in events), timeout=5)
@@ -131,7 +134,8 @@ def main():
     check("D8 real /stop clears", s == 200 and r and r.get("cleared", 0) >= 1, f"{s} {r}")
     drain()
 
-    for label, raw in (("malformed", b"{not json"), ("non-object", b"[1,2]"), ("string flag", b'{"dry_run": "yes"}')):
+    for label, raw in (("malformed", b"{not json"), ("non-object", b"[1,2]"), ("string flag", b'{"dry_run": "yes"}'),
+                       ("body dry_run", b'{"dry_run": true}')):
         fill()
         n = len(svc.preview_queue()["waiting"])
         s, r = post("/stop", raw=raw)
@@ -144,6 +148,46 @@ def main():
     s, r = post("/skip", {"id": cur})
     check("D8 real /skip skips", s == 200 and r and r.get("skipped") == cur, f"{s} {r}")
     drain()
+
+    # D7 (withheld body, xreview r1 on #210): headers promise 64 bytes that never come; the stop must answer at once.
+    fill()
+    n = len(svc.preview_queue()["waiting"])
+    import socket
+    sk = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sk.sendall(b"POST /stop HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n"
+               b"Content-Length: 64\r\n\r\n" % port)
+    t0 = time.monotonic()
+    head, took = "", None
+    while time.monotonic() - t0 < 3.0 and '"cleared"' not in head:   # headers and body may arrive apart
+        try:
+            chunk = sk.recv(4096)
+        except OSError as exc:
+            head += f"<{type(exc).__name__}>"
+            break
+        if not chunk:
+            break
+        head += chunk.decode("latin-1", "replace")
+        if took is None:
+            took = time.monotonic() - t0
+    took = took if took is not None else time.monotonic() - t0
+    sk.close()
+    check("D7 /stop with a withheld body stops at once", head.startswith("HTTP/1.") and " 200 " in head
+          and f'"cleared": {n}' in head and took < 2.0, f"{took:.2f}s {head[:120]!r}")
+    drain()
+
+    # D9: a dry run with output_file touches nothing on disk (xreview r1 on #210).
+    out_dir = mod._output_dir()
+    cache = os.path.dirname(os.path.dirname(out_dir))
+    os.environ["XDG_CACHE_HOME"] = os.path.join(harness.SCRATCH, "fresh-cache")
+    fresh_out = mod._output_dir()
+    s, r = post("/speak", {"text": "W1 file", "output_file": "w1.wav", "dry_run": True})
+    check("D9 dry output_file answers its path", s == 200 and r and str(r.get("output_file", "")).endswith("w1.wav"),
+          f"{s} {r}")
+    check("D9 dry output_file created nothing", not os.path.exists(os.path.dirname(fresh_out)), fresh_out)
+    s, r = post("/speak", {"text": "W2 file", "output_file": "../escape.wav", "dry_run": True})
+    check("D9 an escaping name is still a 400", s == 400, f"{s} {r}")
+    os.environ["XDG_CACHE_HOME"] = cache
+    check("D9 nothing enqueued", not enq or all("W" not in str(a) for a in enq), f"{enq}")
 
     srv.shutdown()
     print(f"  {'all hold' if not FAILS else 'FAILED: ' + ', '.join(FAILS)}")

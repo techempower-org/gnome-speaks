@@ -4939,13 +4939,18 @@ class GnomeSpeaksService:
 
     def preview_queue(self, source=None):
         """A read-only snapshot for the HTTP dry runs (lexicon#54 no_dry_run, gnome-speaks#203): the id of the item
-        playing (or None), the ids waiting in order, and those of `source`. Changes nothing: the waiting items are
-        read under the Queue's own mutex, as GET /queue does, and the current item under _queue_current_lock.
-        A real request a moment later can see a different queue; the preview is what would happen NOW."""
-        with self._tts_queue.mutex:
-            waiting = [(item.id, item.source) for item in self._tts_queue.queue]
+        playing (or None), the ids waiting in order, and those of `source`. Changes nothing.
+
+        One instant, both locks held (xreview r1 on #210): _queue_current_lock, then the Queue's mutex inside it.
+        Nothing takes them the other way round (the dispatcher's get() releases the mutex before it claims under
+        _queue_current_lock, and its hand-back takes the mutex after releasing that lock), so this order cannot
+        deadlock. An item can never show as both waiting and playing; one the dispatcher is claiming at that
+        instant (off the queue, not yet current) shows as neither. A real request a moment later can see a
+        different queue; the preview is what would happen NOW."""
         with self._queue_current_lock:
             current = self._queue_current.id if self._queue_current is not None else None
+            with self._tts_queue.mutex:
+                waiting = [(item.id, item.source) for item in self._tts_queue.queue]
         return {"current": current,
                 "waiting": [i for i, _s in waiting],
                 "source_waiting": [i for i, s in waiting if source is not None and s == source],
@@ -6830,6 +6835,19 @@ def _confine_output_file(requested):
     return resolved, None, None
 
 
+def _preview_output_file(requested):
+    """_confine_output_file for a dry run: the same name check and the same 400 for a name that escapes, resolved
+    against _output_dir() without creating, tightening or checking the directory (that is the real path's job, and
+    its 503s are not previewed). Returns (path, None, None) or (None, 400, words)."""
+    if not isinstance(requested, str) or not requested.strip() or "\0" in requested:
+        return None, 400, "'output_file' must be a non-empty file name"
+    root = os.path.realpath(_output_dir())
+    resolved = os.path.realpath(os.path.join(root, requested))
+    if os.path.commonpath([root, resolved]) != root or resolved == root:
+        return None, 400, ("'output_file' must name a file inside %s" % root)
+    return resolved, None, None
+
+
 class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
     """Lightweight REST handler exposing TTS control to localhost callers."""
 
@@ -7107,27 +7125,11 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     # -- Request body parsing ----------------------------------------------
 
-    _DRY_RUN_BODY_MAX = 4096
-
-    def _body_asks_dry_run(self):
-        """True only for a body that is a JSON object with "dry_run": true. For /stop, the panic button: no body,
-        a malformed one, or one past _DRY_RUN_BODY_MAX all answer False, so the stop happens exactly as before
-        (a bad body never refuses a stop). The body is read either way, so the connection stays in step."""
-        try:
-            n = int(self.headers.get("Content-Length", 0) or 0)
-        except ValueError:
-            return False
-        if n <= 0:
-            return False
-        raw = self.rfile.read(min(n, self._DRY_RUN_BODY_MAX))
-        if n > self._DRY_RUN_BODY_MAX:
-            self.close_connection = True   # the rest stays unread: do not reuse this connection
-            return False
-        try:
-            body = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
-            return False
-        return isinstance(body, dict) and body.get("dry_run") is True
+    def _query_dry_run(self):
+        """True only for `?dry_run=1` or `?dry_run=true` in the request line (POST /stop?dry_run=1). Reads no body."""
+        from urllib.parse import urlparse, parse_qs
+        vals = parse_qs(urlparse(self.path).query).get("dry_run", [])
+        return len(vals) == 1 and vals[0].lower() in ("1", "true")
 
     def _read_json_body(self):
         """Read and parse JSON request body. Returns dict or None on error.
@@ -7180,10 +7182,13 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
         quality = body.get("quality") if body.get("quality") in ("fast", "hd") else None
         voice = body.get("voice") or None
         output_file = body.get("output_file") or None
+        dry = body.get("dry_run") is True
         if output_file is not None:
             # Confined to one cache directory (#186): a caller names a file,
-            # never a place on disk.
-            output_file, status, bad = _confine_output_file(output_file)
+            # never a place on disk. A dry run resolves the name the same way but
+            # creates and tightens nothing (xreview r1 on #210).
+            output_file, status, bad = (_preview_output_file(output_file) if dry
+                                        else _confine_output_file(output_file))
             if bad:
                 self._send_error_json(status, bad)
                 return
@@ -7207,11 +7212,11 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
                 400, "'coalesce'/'kind' requires a 'source' key")
             return
 
-        if body.get("dry_run") is True:
-            # Preview (gnome-speaks#203): the same validation and the same refusals (400/503/429) as the real
-            # request, then what it WOULD do, with nothing enqueued, flushed, cut or coalesced. One side effect is
-            # shared with the real path: a named output_file is confined through _confine_output_file, which may
-            # create the 0700 output directory; no audio file is written.
+        if dry:
+            # Preview (gnome-speaks#203): the same validation and refusals (400/503/429) as the real request, then
+            # what it WOULD do. Nothing is enqueued, flushed, cut or coalesced, and nothing is written or created
+            # on disk: an output_file is resolved by _preview_output_file, which does not prepare the directory,
+            # so the real path's directory-state refusals (a symlinked or foreign out/: 503) are not previewed.
             peek = svc.preview_queue(source if coalesce else None)
             flush = list(peek["waiting"]) if body.get("interrupt") else []
             cut = peek["current"] if body.get("interrupt") else None
@@ -7313,7 +7318,9 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_stop(self):
         svc = self.service
-        if self._body_asks_dry_run():
+        if self._query_dry_run():
+            # The dry run is a QUERY flag here, never a body (xreview r1 on #210): /stop is the panic button and
+            # still never reads its body, so no slow, withheld or malformed body can delay or refuse a stop.
             peek = svc.preview_queue()
             self._send_json({"ok": True, "dry_run": True,
                              "would": {"clear": peek["waiting"], "stop_current": peek["current"],
