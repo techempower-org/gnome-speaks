@@ -69,5 +69,5 @@ This does **not** exercise a real microphone's echo or room: a test on JP's own 
 ## Re-measuring after any change
 
 - Bench: `bench_stt.py` and `HANDOFF.md` in `~/Projects/ha/scratch/stt-ab-20261215/`; run on the GPU bench host through the dreamteam GPU ledger (`dreamteam gpu claim`), never on the voice host's GPU. Results: the bench host, `~/work/stt-ab/ab-20261215.jsonl`.
-- Capture harness (fake-mic Chrome, level and WER scoring): `scratch/capture-ab/` in the lucid-voice worktree (`page.html`, `collector.py`, `run1.sh`, `matrix.sh`, `levels.py`, `score.py`).
+- Capture harness (fake-mic Chrome, level and WER scoring): `capture-ab/` beside the bench, in `~/Projects/ha/scratch/stt-ab-20261215/` (has a README; `page.html`, `collector.py`, `run1.sh`, `matrix.sh`, `levels.py`, `score.py`).
 - Quick live check: send a WAV (16 kHz mono) to the voice host on port 10300 with a Wyoming client and read `ASR RESULT` lines in `journalctl -u wyoming-onnx-asr` (text is not logged; only duration and character count).
