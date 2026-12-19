@@ -60,6 +60,8 @@ systemctl --user restart gnome-speaks.service
 
 No separate build step -- files are plain JS and Python (no transpilation, no bundling).
 
+**Desktop service runs from a release tree** (Sen 2026-12-19): `scripts/install-release.sh --sha <sha> [--apply]` clones main at one sha into `~/srv/wt/gnome-speaks/releases/<sha>`, repoints `current` and a systemd user drop-in (ExecStart and ExecStopPost), restarts and reads State and `/talk` back; `--apply` only in daylight with the desk session IdleHint=yes. The Syncthing checkout stays the owner's working copy and is never pulled or overwritten. Mechanism: `tests/repros/install-release`.
+
 `./pack.sh` builds the extensions.gnome.org submission zip via the official
 `gnome-extensions pack` into `dist/` (gitignored). Extension only -- the service
 is not a shell component and never ships in that zip.
