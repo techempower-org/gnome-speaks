@@ -1,0 +1,4 @@
+# install-release (Sen 2026-12-19): scripts/install-release.sh puts the service on a clean release tree
+# (clone at a sha, current symlink, systemd user drop-in repointing ExecStart and ExecStopPost) so a
+# Syncthing working copy with uncommitted edits is never pulled or overwritten. Fake systemctl/loginctl/curl.
+release: repro_install_release.py
