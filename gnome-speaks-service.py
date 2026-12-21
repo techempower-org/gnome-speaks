@@ -1693,9 +1693,10 @@ def _speech_ready(need_azure=False):
     front door has to agree with the routing wyoming.skip_azure() applies
     downstream, or a complete offline install is refused at the door.
 
-    need_azure=True is for the one caller that has no local path at all:
-    Talk is speech_tts.talk_fullduplex(), which posts to Azure directly and
-    streams Azure STT -- no Wyoming seam on either side.
+    need_azure=True is for the one caller that still has no local path: the
+    agent talk seam (HTTP), which streams Azure both ways. The D-Bus Talk() has
+    one since #195 (speech_tts.talk_fullduplex speaks through Wyoming then
+    listens when wyoming.skip_azure()).
     """
     if CONFIG.get("key"):
         return None
@@ -5398,7 +5399,9 @@ class GnomeSpeaksService:
             if self.current_state not in ("idle",):
                 self.stop(drain_queue=False)
             with self._talk_lock:
-                missing = _speech_ready(need_azure=True)
+                # Talk has a local path since speech-to-cli routes it via Wyoming
+                # when skip_azure() (#195): the plain readiness verdict applies.
+                missing = _speech_ready()
                 if missing:
                     GLib.idle_add(self._emit_error, missing)
                     return "error: speech not configured"
