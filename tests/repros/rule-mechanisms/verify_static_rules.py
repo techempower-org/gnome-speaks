@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""#205: static mechanisms for three CLAUDE.md rules that named none.
+"""#205: static mechanisms for four CLAUDE.md rules that named none.
 
 A rule is not a state until something goes red when it is broken. These three
 are cheap to check from source, so they are checked here:
 
   A  `log()` is deprecated in GJS -- extension.js / prefs.js must not call a
      bare `log(...)` (console.log/warn/error/debug instead).
-  B  pw-record ignores SIGTERM -- any service function that calls
-     `.terminate()` must also call `.kill()` (escalate to SIGKILL), the shape
-     of `_reap_recorder`. A terminate() with no kill() leaves pw-record alive.
+  B  pw-record ignores SIGTERM -- any function in the root or scripts/
+     sources that calls `.terminate()` or sends SIGTERM must also send SIGKILL
+     (the shape of `_reap_recorder`), and no pkill/killall of a recorder
+     without -9.
   C  Never a fixed scratch path -- no tracked file under tests/ may hard-code a
      `/tmp/...` or `/var/tmp/...` path in CODE (comments and prose are fine).
      Scratch is per-PID (mktemp / the repo's gitignored tmp/), because two
      agents sharing one fixed dir corrupted each other (2026-09-06).
+  D  Every speech path claims `_speak_token`: audio is played only inside the
+     speech workers, a function that starts `_speak_worker` / `_talk_worker`
+     claims the token first, and the streaming worker claims it itself.
 
 Each detector has a POSITIVE CONTROL: it is run on a planted violation (and a
 planted clean sample) first, and if it cannot see the plant the result is a
@@ -66,13 +70,25 @@ def bare_log_calls(src):
     return out
 
 
-# --- B: terminate() without kill() ----------------------------------------
+# --- B: terminate()/SIGTERM without a SIGKILL ------------------------------
 
-def _calls_attr(node, name):
-    for sub in ast.walk(node):
-        if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
-                and sub.func.attr == name):
-            return sub.lineno
+def _signal_of(call):
+    """"term" / "kill" for a call that signals a process, else None."""
+    if not isinstance(call.func, ast.Attribute):
+        return None
+    attr = call.func.attr
+    on_os = isinstance(call.func.value, ast.Name) and call.func.value.id == "os"
+    if attr == "terminate":
+        return "term"
+    if attr == "kill" and not on_os:
+        return "kill"
+    if attr == "send_signal" or (on_os and attr in ("kill", "killpg")):
+        args = call.args[1:] if on_os else call.args
+        sent = " ".join(ast.unparse(a) for a in args)
+        if re.search(r"SIGTERM|\b15\b", sent):
+            return "term"
+        if re.search(r"SIGKILL|\b9\b", sent):
+            return "kill"
     return None
 
 
@@ -81,10 +97,76 @@ def terminate_without_kill(src):
     for fn in ast.walk(ast.parse(src)):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        line = _calls_attr(fn, "terminate")
-        if line is not None and _calls_attr(fn, "kill") is None:
-            out.append((line, fn.name))
+        seen = {}
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Call) and _signal_of(sub):
+                seen.setdefault(_signal_of(sub), sub.lineno)
+        if "term" in seen and "kill" not in seen:
+            out.append((seen["term"], fn.name))
     return out
+
+
+# pkill/killall sends SIGTERM unless told otherwise.
+_PKILL_REC = re.compile(r"\b(pkill|killall)\b.*\b(pw-record|pw-cat|parec)")
+
+
+def soft_pkill_recorder(src):
+    return [(n, line.strip()) for n, line in enumerate(src.splitlines(), 1)
+            if not line.lstrip().startswith(("#", "//"))
+            and _PKILL_REC.search(line)
+            and not re.search(r"-9\b|KILL", line)]
+
+
+# --- D: every speech path claims _speak_token ------------------------------
+# Playback happens in these functions only; whoever launches one of the two
+# workers claims the token first; the streaming worker claims it itself.
+_SINK_OWNERS = {"_speak_worker", "_talk_worker", "_stream_conversation_worker",
+                "_PreparedSentence"}
+_WORKERS = ("_speak_worker", "_talk_worker")
+_SINK = re.compile(r"(^speech_tts\.(tts|tts_play|talk_fullduplex)$)|(\.play$)")
+
+
+def _claims(node):
+    """Line numbers of `self._speak_token = <something that is not None>`."""
+    return [a.lineno for a in ast.walk(node) if isinstance(a, ast.Assign)
+            and any(ast.unparse(t) == "self._speak_token" for t in a.targets)
+            and not (isinstance(a.value, ast.Constant) and a.value.value is None)]
+
+
+def unclaimed_speech(src):
+    """(violations [(line, text)], names of the workers/streamer seen)."""
+    out, seen = [], set()
+
+    def walk(node, chain):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)):
+                if ch.name == "_stream_conversation_worker":
+                    seen.add(ch.name)
+                    if not _claims(ch):
+                        out.append((ch.lineno, f"{ch.name}() never claims"))
+                walk(ch, chain + [ch])
+                continue
+            if isinstance(ch, ast.Call):
+                name = ast.unparse(ch.func)
+                if (_SINK.search(name)
+                        and not _SINK_OWNERS & {c.name for c in chain}):
+                    out.append((ch.lineno, f"{name}() plays audio outside the "
+                                           f"speech workers"))
+                targets = [ast.unparse(k.value) for k in ch.keywords
+                           if k.arg == "target"]
+                for worker in _WORKERS:
+                    if f"self.{worker}" in [name] + targets:
+                        seen.add(worker)
+                        owner = chain[-1] if chain else None
+                        if not owner or not any(n < ch.lineno
+                                                for n in _claims(owner)):
+                            out.append((ch.lineno, f"{worker} started with no "
+                                                   f"earlier claim"))
+            walk(ch, chain)
+
+    walk(ast.parse(src), [])
+    return out, seen
 
 
 # --- C: fixed /tmp or /var/tmp paths in test code --------------------------
@@ -174,6 +256,27 @@ control("B terminate without kill",
         terminate_without_kill("def f(p):\n    p.terminate()\n    p.wait()\n"),
         terminate_without_kill("def f(p):\n    p.terminate()\n"
                                "    p.kill()\n"))
+for planted in ("p.send_signal(signal.SIGTERM)", "os.kill(p.pid, signal.SIGTERM)",
+                "os.killpg(g, 15)"):
+    control(f"B {planted}", terminate_without_kill(f"def f(p):\n    {planted}\n"),
+            terminate_without_kill(f"def f(p):\n    {planted}\n"
+                                   "    os.kill(p.pid, signal.SIGKILL)\n"))
+control("B pkill",
+        soft_pkill_recorder('subprocess.run(["pkill", "pw-record"])\n'),
+        soft_pkill_recorder("# pkill pw-record\npkill -9 pw-record\n"))
+_OK_D = ("class S:\n    def speak(self):\n        self._speak_token = t\n"
+         "        Thread(target=self._speak_worker)\n"
+         "    def _speak_worker(self):\n        speech_tts.tts(x)\n")
+for label, planted in (
+        ("new playback site", "class S:\n    def beep(self):\n        speech_tts.tts(x)\n"),
+        ("no claim", _OK_D.replace("self._speak_token = t", "pass")),
+        ("claim of None", _OK_D.replace("token = t", "token = None")),
+        ("claim after launch", "class S:\n    def f(self):\n        self._talk_worker()\n"
+                               "        self._speak_token = t\n"),
+        ("streamer", "class S:\n    def _stream_conversation_worker(self):\n"
+                     "        item.play()\n")):
+    control(f"D {label}", unclaimed_speech(planted)[0],
+            unclaimed_speech(_OK_D)[0])
 control("C fixed tmp (py)",
         fixed_tmp_python("D = '/tmp/audit-repro/state'\n"
                          "E = os.path.join(\"/var/tmp\", 'x')\n"),
@@ -211,13 +314,38 @@ if not os.path.isfile(SVC_PATH):
 else:
     with open(SVC_PATH, encoding="utf-8") as fh:
         svc_src = fh.read()
-    hits = terminate_without_kill(svc_src)
-    n_term = len(re.findall(r"\.terminate\(\)", svc_src))
-    for n, fn in hits:
-        violations.append(f"B service:{n}: {fn}() calls terminate() with no "
-                          f"kill() escalation (pw-record ignores SIGTERM)")
-    print(f"  B  service: {n_term} terminate() call(s), "
-          f"{len(hits)} without a kill() escalation")
+    sources = [SVC_PATH] + sorted(
+        os.path.join(d, f) for d in (WT, os.path.join(WT, "scripts"))
+        if os.path.isdir(d) for f in os.listdir(d)
+        if f.endswith((".py", ".sh", ".js"))
+        and os.path.join(d, f) != SVC_PATH
+        and f != os.path.basename(SVC_PATH))
+    n_soft = 0
+    for path in sources:
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        name = os.path.relpath(path, WT)
+        if path == SVC_PATH or path.endswith(".py"):
+            for n, fn in terminate_without_kill(src):
+                n_soft += 1
+                violations.append(f"B {name}:{n}: {fn}() sends SIGTERM with no "
+                                  f"SIGKILL escalation (pw-record ignores it)")
+        for n, line in soft_pkill_recorder(src):
+            n_soft += 1
+            violations.append(f"B {name}:{n}: pkill/killall of a recorder "
+                              f"without -9: {line}")
+    print(f"  B  {len(sources)} source file(s), {n_soft} unescalated SIGTERM(s)")
+
+    hits, seen = unclaimed_speech(svc_src)
+    for n, what in hits:
+        violations.append(f"D service:{n}: {what} (_speak_token fences "
+                          f"playback cleanup)")
+    missing = set(_WORKERS + ("_stream_conversation_worker",)) - seen
+    if missing:
+        setup_errors.append(f"D: never saw {sorted(missing)}; renamed? the "
+                            f"rule would be checking nothing")
+    print(f"  D  service: {len(seen)} speech worker(s) seen, "
+          f"{len(hits)} unclaimed path(s)")
 
 files = [f for f in tracked_test_files()
          if f.endswith((".py", ".sh", ".js")) and os.path.isfile(f)]
@@ -242,5 +370,5 @@ if violations:
         print(f"  FAIL: {v}")
     print(f"FAIL: {len(violations)} rule violation(s)")
     sys.exit(1)
-print("PASS: no bare log(), every terminate() escalates to kill(), "
-      "no fixed scratch path in tests/")
+print("PASS: no bare log(), every SIGTERM escalates to SIGKILL, "
+      "no fixed scratch path in tests/, every speech path claims _speak_token")
