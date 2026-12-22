@@ -41,7 +41,10 @@ def main():
     if not os.path.exists(SCRIPT):
         print("FAIL: this tree has no scripts/install-release.sh")
         return 1
-    tmp = tempfile.mkdtemp(prefix="gs-release.", dir=os.environ.get("TMPDIR", "/var/tmp"))
+    # derived from this tree, never a fixed path (rule-mechanisms C)
+    scratch = os.path.join(WT, "tmp", "repros")
+    os.makedirs(scratch, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="gs-release.", dir=scratch)
     import atexit
     atexit.register(shutil.rmtree, tmp, True)
     origin, root, units, shims, log = (os.path.join(tmp, d) for d in ("origin", "root", "units", "bin", "calls.log"))
