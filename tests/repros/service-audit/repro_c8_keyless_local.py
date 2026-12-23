@@ -13,7 +13,8 @@ After: ONE `_speech_ready()` helper owns the verdict and names what is missing.
       speech_backend=local
   K4  key=None + local, LAN server on cooldown: refused ("cooldown", "Azure");
       cooldown lifted -> ready again
-  K5  need_azure=True (agent talk seam): refused even keyless-local, says why
+  K5  POST /talk seam (talk_seam): NOT refused keyless-local since #195 --
+      it runs the same worker as D-Bus Talk (engine stubbed)
   K5b D-Bus Talk(): NOT refused keyless-local since #195 (engine stubbed)
   K6  POST /speak on a port-0 server, keyless-local: 200 and TTS actually runs
   K7  POST /speak, key=None, no wyoming_host: 503 and the error names the
@@ -103,9 +104,17 @@ def helper_verdicts(mod, wy, svc):
     check("K4", down_refused and mod._speech_ready() is None,
           f"on cooldown: {msg!r}; lifted: {mod._speech_ready()!r}")
 
-    # -- K5: Talk has no local path and must say so -------------------------
-    msg = mod._speech_ready(need_azure=True) or ""
-    check("K5", "Talk" in msg, f"helper (agent seam, need_azure=True): {msg!r}")
+    # -- K5 (#195): POST /talk is D-Bus Talk's own worker, so it has the same
+    # local route and a keyless speech_backend=local install is NOT a 503.
+    calls = []
+    orig = mod.speech_tts.talk_fullduplex
+    mod.speech_tts.talk_fullduplex = lambda *a, **k: (calls.append(1) or {"spoken": True, "text": "hi back"})
+    try:
+        st, out = svc.talk_seam("hello", wait_seconds=2)
+    finally:
+        mod.speech_tts.talk_fullduplex = orig
+    check("K5", st == 200 and calls == [1] and out.get("reply") == "hi back",
+          f"keyless local POST /talk: status={st} body={out!r}, engine calls={calls}")
 
     # -- K5b (#195): Talk now has a local path (speech-to-cli routes it via
     # Wyoming when skip_azure()), so a keyless speech_backend=local install is

@@ -85,7 +85,8 @@ hours → 503 via `_agent_seam_refusal()`, the one verdict both seams read),
 HTTP, `{"text", "listen": {"seconds", "silence_timeout"}, "source"}` → `{"heard", "reply",
 "ms"}`, heard false = silence; blocks for the exchange; admitted like `/speak` (503); 409
 while another Talk runs; waits for the queue to play out and claims idle→speaking, never
-`stop()`s; still Azure full-duplex only, `tests/repros/http-talk`), `GET /status` (carries
+`stop()`s; full-duplex Azure, or speak-then-listen through Wyoming when `skip_azure()` (#195,
+speech-to-cli `talk_fullduplex`), so a keyless local install is not refused; `tests/repros/http-talk`), `GET /status` (carries
 `extension`, see the master-switch gotcha), `/queue` (pending + `source` +
 per-item outcomes: done/canceled/interrupted/error/suppressed),
 `/voices`, `/chronicle` (`?limit&q&kind=you|spoken`, oldest-first),
