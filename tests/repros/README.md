@@ -28,7 +28,7 @@ you export `GS_SVC_PATH` yourself for a single suite.
 |---|---|
 | worktree dir (sibling modules: `spellbook.py`, `injector.py`, `ibus_injector.py`) | `dirname(GS_SVC_PATH)`; `GS_WT` overrides it only to mix trees deliberately |
 | scratch / state | per-PID under this repo's gitignored `tmp/repros/`; `GS_REPRO_SCRATCH` pins it, and a pinned dir is never reset or deleted by a suite |
-| `SPEECH_ENGINE_PATH` | `~/Projects/speech-to-cli` unless set (see CLAUDE.md, External Dependencies) |
+| `SPEECH_ENGINE_PATH` | `~/Projects/speech-to-cli` unless set (see CLAUDE.md, External Dependencies). `run_all.sh` imports the engine first and, if it cannot, prints one `SETUP FAILURE:` line and exits 2 |
 
 Two rules the suites enforce on themselves, both learned the hard way on
 2026-09-06:
@@ -83,7 +83,9 @@ before this, every PR appended a row to the table below and a `run` line to
 
    An optional `label: ` prefix (split at the first `: `), then the command,
    split on whitespace (no quoting). A `*.py` first token runs under `python3`
-   with stderr discarded and a 300 s timeout; anything else is executed
+   with stderr kept in a per-check log (the last lines are printed when the
+   check fails; the log directory is named at the end of a red run) and a 300 s
+   timeout; anything else is executed
    directly (resolved relative to the suite dir — `../../leak-scan.sh` is how
    `leak-scan/` reaches the repo-level script) with stderr merged and a 60 s
    timeout. Blank lines and `#` comments are skipped — put the *why* next to
@@ -153,6 +155,7 @@ The table is **generated** from `tests/repros/*/BASELINE.md` by
 | `prefs-rig` | #82 | merge base of the branch | more warnings than baseline = fail |
 | `quiet-hours` | quiet hours feature (2026-09-12) | `c1f16f0` | **verified** — the tree has no `quiet_hours_active()`; reported as the failure without running the HTTP checks |
 | `rule-mechanisms` | #205 | `69d3553` + red controls | **no historical red in-repo** — the fixed scratch paths of 2026-09-06 predate the suites' move into the repo (`3dcb8fe`, which scans clean: 59 files). Red controls instead, each verified on `69d3553`: one `console.debug(` in extension.js turned into `log(` → A fails; `proc.kill()` removed from `_reap_recorder` → B fails; `PLANTED = "/var/tmp/shared-state"` appended to `isolation.py` → C fails (3 violations, rc=1). Every detector also runs its own planted sample first; a miss is exit 2 |
+| `run-all-setup` | missing engine reds every check (2026-12-24) | `a62a885` (`run_all.sh`) | **verified** — E1–E4 run every check instead of one SETUP FAILURE line; G1 loses the failing check's stderr |
 | `sentence-split` | #154 | `5dde4b4` | **verified** — s1 fails (2 synthesis calls: `Beta two follows.Gamma three ends.` spoken and subtitled as one); s2 fails 7 of 13 rows — the issue's `. ` token, two boundaries in one token, `
 `, double space, `!`/`?`, an ellipsis, `e.g.` — every shape where the buffer ends in `[.!?]` + whitespace with a second boundary before it. Guards green on both sides: tokenizer-shaped tokens, `3.5`, fullwidth punctuation (not a boundary, unchanged), no terminal punctuation |
 | `service-audit` | #18–#20, #110, #124 (c8 config-watch), #130 | `7899ccb` | derived (`merge^1`), not re-run; c8 batch-error-toast verified against `025df92` (E1 fails) |

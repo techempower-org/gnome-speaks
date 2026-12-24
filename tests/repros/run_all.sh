@@ -45,6 +45,28 @@ case "$SVC" in /*) ;; *) SVC="$PWD/$SVC" ;; esac
 export GS_SVC_PATH="$SVC"
 rc=0
 
+# ENGINE PREFLIGHT. Every suite imports the service, and the service imports these
+# speech-to-cli modules: without them each check fails the same way (88 of 101 on
+# 2026-12-24). Say it once and stop. Absolute, because suites cd before importing.
+ENGINE="${SPEECH_ENGINE_PATH:-$HOME/Projects/speech-to-cli}"
+case "$ENGINE" in /*) ;; *) ENGINE="$PWD/$ENGINE" ;; esac
+export SPEECH_ENGINE_PATH="$ENGINE"
+setup_fail() { echo "SETUP FAILURE: $*"; exit 2; }
+[ -d "$ENGINE" ] || setup_fail "speech-to-cli engine not found at $ENGINE (clone it or set SPEECH_ENGINE_PATH)"
+for _m in state wyoming audio stt speech_tts; do
+    [ -f "$ENGINE/$_m.py" ] || setup_fail "speech-to-cli engine at $ENGINE has no $_m.py"
+done
+_err=$(cd "$HERE" && PYTHONDONTWRITEBYTECODE=1 timeout 60 python3 -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); import state, wyoming, audio, stt, speech_tts' \
+    "$ENGINE" 2>&1 >/dev/null) \
+    || setup_fail "speech-to-cli engine at $ENGINE does not import: $(printf '%s\n' "$_err" | tail -1)"
+
+# Per-check logs: a python suite's stderr (a traceback, the reason for a red) and
+# a script suite's merged output. Kept only when the run is not green.
+mkdir -p "$REPO/tmp" && LOGDIR=$(mktemp -d "$REPO/tmp/run_all-$$-XXXX") \
+    || setup_fail "cannot create a log directory under $REPO/tmp"
+logfile() { printf '%s/%s.log' "$LOGDIR" "$(printf '%s' "$1.$2" | tr -c 'A-Za-z0-9._-' '_')"; }
+
 # Summarise a suite's stdout. Order matters: a per-case "[PASS] D ..." line is
 # more informative than the trailing "ALL GREEN", and a red must name its
 # scenario, so bracketed case lines win over the roll-up.
@@ -94,7 +116,7 @@ tally() {
         *) n_fail=$((n_fail + 1)); rc=1 ;;
     esac
 }
-line() {
+line() {   # line <suite> <label> <rc> <stdout> <logfile>
     case "$3" in
         0) _l_tag="" ;;
         2) _l_tag="  [SETUP FAILURE]" ;;
@@ -104,6 +126,9 @@ line() {
     tally "$3"
     printf '%-16s %-34s rc=%s%s  %s\n' "$1" "$2" "$3" "$_l_tag" \
         "$(summarise "$4" "$1/$2" "$3" | cut -c1-80)"
+    if [ "$3" != 0 ] && [ -s "$5" ]; then
+        tail -n 8 "$5" | cut -c1-200 | sed 's/^/    | /'
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -133,8 +158,10 @@ line() {
 # gate green on a test that never ran), no BASELINE.md, or when the generated
 # table in README.md is stale. Its fix is always "run tests/repros/gen_readme.sh".
 # ---------------------------------------------------------------------------
+log=$(logfile manifests gen_readme)
 out=$(timeout 60 "$HERE/gen_readme.sh" --check 2>&1); st=$?
-line manifests "gen_readme.sh --check" "$st" "$out"
+printf '%s\n' "$out" > "$log"
+line manifests "gen_readme.sh --check" "$st" "$out" "$log"
 
 for list in $(cd "$HERE" && ls -d -- */suite.list 2>/dev/null | LC_ALL=C sort); do
     suite="${list%/suite.list}"
@@ -150,11 +177,13 @@ for list in $(cd "$HERE" && ls -d -- */suite.list 2>/dev/null | LC_ALL=C sort); 
         # shellcheck disable=SC2086  -- word splitting is the contract
         set -- $cmd
         first="$1"; shift
+        log=$(logfile "$suite" "$label")
         case "$first" in
-            *.py) out=$(cd "$HERE/$suite" && timeout 300 python3 "$first" "$@" 2>/dev/null); st=$? ;;
-            *)    out=$(cd "$HERE/$suite" && timeout 60 "$HERE/$suite/$first" "$@" 2>&1); st=$? ;;
+            *.py) out=$(cd "$HERE/$suite" && timeout 300 python3 "$first" "$@" 2>"$log"); st=$? ;;
+            *)    out=$(cd "$HERE/$suite" && timeout 60 "$HERE/$suite/$first" "$@" 2>&1); st=$?
+               printf '%s\n' "$out" > "$log" ;;
         esac
-        line "$suite" "$label" "$st" "$out"
+        line "$suite" "$label" "$st" "$out" "$log"
     done < "$HERE/$list"
 done
 
@@ -183,7 +212,9 @@ if [ -x "$HERE/prefs-rig/run.sh" ] && command -v gjs >/dev/null 2>&1; then
         # it cannot start -- so the one check that actually flaked reported
         # `rc=1` followed by nothing at all. It was the only branch written by
         # hand instead of using the fix three lines above it.
-        line prefs-rig "run.sh (gjs/broadway)" "$st" "$out"
+        log=$(logfile prefs-rig run.sh)
+        printf '%s\n' "$out" > "$log"
+        line prefs-rig "run.sh (gjs/broadway)" "$st" "$out" "$log"
     else
         printf '%-16s %-34s SKIP (no %s:prefs.js baseline)\n' prefs-rig "run.sh" "$ref"
     fi
@@ -198,5 +229,11 @@ _sum="$n_total checks: $n_pass pass, $n_fail fail"
 [ "$n_setup" -gt 0 ] && _sum="$_sum, $n_setup SETUP FAILURE"
 [ "$n_incomplete" -gt 0 ] && _sum="$_sum, $n_incomplete HARNESS INCOMPLETE"
 echo "$_sum"
-[ $rc -eq 0 ] && echo "ALL SUITES GREEN" || echo "SOME SUITES FAILED"
+if [ $rc -eq 0 ]; then
+    rm -rf "${LOGDIR:?}"
+    echo "ALL SUITES GREEN"
+else
+    echo "per-check logs: $LOGDIR"
+    echo "SOME SUITES FAILED"
+fi
 exit $rc
