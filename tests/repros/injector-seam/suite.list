@@ -4,3 +4,5 @@ repro_fallback_retry.py
 repro_fake_context_fallback.py
 repro_derive_cache.py
 repro_no_global_engine_noise.py
+# the four above need the IBus typelib: without it each must say so and exit 2
+repro_no_typelib.py

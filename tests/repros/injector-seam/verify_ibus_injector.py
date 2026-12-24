@@ -60,6 +60,10 @@ sys.path.insert(0, WT)
 import ibus_injector as ib  # noqa: E402
 from ibus_injector import IbusInjector, _Coalescer  # noqa: E402
 
+if not ib.HAS_IBUS:
+    print("!! SETUP FAILURE: IBus typelib (gir1.2-ibus-1.0) not importable")
+    sys.exit(2)
+
 FAILS = []
 
 
