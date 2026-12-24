@@ -70,6 +70,10 @@ except Exception as exc:  # pragma: no cover - setup, not the defect
     print(f"!! SETUP FAILURE: cannot import ibus_injector from {WT}: {exc}")
     sys.exit(2)
 
+if not ib.HAS_IBUS:
+    print("!! SETUP FAILURE: IBus typelib (gir1.2-ibus-1.0) not importable")
+    sys.exit(2)
+
 if not ib.prior_engine_path().startswith(RUNTIME):
     print(f"!! SETUP FAILURE: breadcrumb path escaped the sandbox: "
           f"{ib.prior_engine_path()}")

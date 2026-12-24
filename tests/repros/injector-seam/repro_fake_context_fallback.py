@@ -165,6 +165,9 @@ def main():
     except Exception as exc:
         print(f"!! SETUP FAILURE: cannot import ibus_injector from {WT}: {exc}")
         return 2
+    if not ib.HAS_IBUS:
+        print("!! SETUP FAILURE: IBus typelib (gir1.2-ibus-1.0) not importable")
+        return 2
     ib.FOCUS_WAIT = 0.01
     ib.CONTENT_TYPE_GRACE = 0.0
     prior_crumb = os.path.join(RUNTIME, "gnome-speaks", "prior-engine")
