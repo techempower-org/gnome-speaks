@@ -1,0 +1,4 @@
+# run_all.sh itself: with no speech-to-cli engine it must say so once, not fail every check; a failing
+# check's stderr must be kept and shown. Drives a COPY of the runner over two stub checks in scratch
+# (running the real tree from inside itself would recurse).
+runner: repro_run_all_setup.py

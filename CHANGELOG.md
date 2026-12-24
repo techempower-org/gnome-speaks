@@ -5,6 +5,12 @@ annotated tags (`git tag -n5`).
 
 ## Unreleased
 
+### Tests
+
+- `tests/repros/run_all.sh` checks first that it can import the speech-to-cli engine and
+  prints one `SETUP FAILURE:` line if it cannot, instead of failing every check. Python
+  stderr is kept per check and its last lines are printed for a failing one.
+
 ### Security
 
 - **Per-install HTTP token** ([#186](https://github.com/techempower-org/gnome-speaks/issues/186)
