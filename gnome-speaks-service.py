@@ -218,6 +218,8 @@ LOOP_ERROR_CAP = 3
 # toast (#173). Never a hot retry: every retry is preceded by a wait.
 LOOP_RESTART_RETRIES = 3
 LOOP_RESTART_WAIT_SECONDS = 10.0
+# POST /speak expires_in bound (Flow 6960b195): a caller value outside (0, max] is a 400, not a clamp.
+SPEAK_EXPIRY_MAX_SECONDS = 86400
 # POST /talk queues behind current speech, never interrupts (#196): it waits
 # at most this long for the queue to play out and the state to go idle, then
 # answers 503 having said nothing.
@@ -2314,6 +2316,43 @@ class TTSQueueItem:
     enqueued_at: float = 0.0
     source: str | None = None       # coalescing key: "only my latest matters"
     drain_gen: int = 0              # _drain_gen when enqueued (see dispatcher)
+    expires_at: float | None = None  # unix time; past it the item is dropped, never played
+
+
+def _parse_speak_expiry(body, now):
+    """POST /speak's expiry (Flow 6960b195) -> (expires_at unix seconds or None, error words or None).
+
+    One of: ``expires_at`` (unix seconds, or ISO 8601 WITH an offset) or ``expires_in`` (seconds from now, in
+    (0, SPEAK_EXPIRY_MAX_SECONDS]). Both at once, a bool, a non-finite number or a naive ISO time is an error: a
+    sender that names an expiry wants it honoured, and a guess at the time zone could play an alarm hours late."""
+    has_at, has_in = "expires_at" in body, "expires_in" in body
+    if not has_at and not has_in:
+        return None, None
+    if has_at and has_in:
+        return None, "give 'expires_at' or 'expires_in', not both"
+    if has_in:
+        v = body["expires_in"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None, "'expires_in' must be a number of seconds"
+        if not 0 < v <= SPEAK_EXPIRY_MAX_SECONDS:
+            return None, f"'expires_in' must be in (0, {SPEAK_EXPIRY_MAX_SECONDS}] seconds"
+        return now + float(v), None
+    v = body["expires_at"]
+    if isinstance(v, bool):
+        return None, "'expires_at' must be unix seconds or ISO 8601 with an offset"
+    if isinstance(v, (int, float)):
+        if not math.isfinite(v):
+            return None, "'expires_at' must be a finite number"
+        return float(v), None
+    if isinstance(v, str):
+        try:
+            t = datetime.datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None, "'expires_at' is not an ISO 8601 time"
+        if t.tzinfo is None or t.utcoffset() is None:
+            return None, "'expires_at' needs an offset (e.g. -08:00 or Z): a naive time is ambiguous"
+        return t.timestamp(), None
+    return None, "'expires_at' must be unix seconds or ISO 8601 with an offset"
 
 
 class _PreparedSentence:
@@ -2667,6 +2706,10 @@ class GnomeSpeaksService:
         # exposed on GET /queue so the /speak id isn't write-only. Exactly one
         # terminal outcome per item (Android-style invariant).
         self._queue_recent = deque(maxlen=16)
+        # Utterances that expired before they could start (Flow 6960b195): refused at the door (410) or dropped
+        # from the queue. Counted for GET /queue; never played. Incremented from HTTP and dispatcher threads.
+        self._expired_count = 0
+        self._expired_lock = threading.Lock()
         # Bumped by every drain. The dispatcher captures it before dequeuing
         # and re-reads it once it has the item, so a /stop that lands in the
         # gap between "off the queue" and "playing" still kills the item.
@@ -4414,7 +4457,7 @@ class GnomeSpeaksService:
     # -- TTS: Using speech_tts.tts() directly ------------------------------
 
     def enqueue_speech(self, text, voice=None, quality=None, output_file=None,
-                       source=None, coalesce=False):
+                       source=None, coalesce=False, expires_at=None):
         """Create and enqueue an HTTP speech item for serial playback.
 
         Args:
@@ -4424,6 +4467,9 @@ class GnomeSpeaksService:
                 UNSPOKEN items first — the newest status wins. The item that
                 is currently PLAYING is never killed by coalescing; use /skip
                 or interrupt for that.
+            expires_at: optional unix time. An item still waiting at that time
+                (behind a dictation, a pause, a call or a long queue) is dropped
+                and counted, never played. One that has started plays to its end.
 
         Returns (item_id, position, dropped_ids) where position is the number
         of items ahead (0 = will play next). Raises queue.Full at capacity.
@@ -4437,6 +4483,7 @@ class GnomeSpeaksService:
             enqueued_at=time.time(),
             source=source,
             drain_gen=self._drain_gen,
+            expires_at=expires_at,
         )
         with self._enqueue_lock:
             dropped = (self._coalesce_source(source)
@@ -4500,6 +4547,41 @@ class GnomeSpeaksService:
             log.info("Coalesced source %r: dropped %d unspoken item(s): ids %s",
                      source, len(dropped), dropped)
         return dropped
+
+    def _count_expired(self, n=1):
+        with self._expired_lock:
+            self._expired_count += n
+
+    def _expire_item(self, item, now):
+        """Record one queued item as expired: never played, counted, one terminal outcome."""
+        self._count_expired()
+        self._queue_recent.append({"id": item.id, "outcome": "expired"})
+        log.info("Speech queue: item %d expired %.1f s ago (source %r) -- dropped, not played",
+                 item.id, now - item.expires_at, item.source)
+
+    def _drop_expired_queued(self, now=None):
+        """Drop every waiting item whose expiry has passed (Flow 6960b195). Returns the dropped ids.
+
+        Runs while the queue is HELD (a dictation, a pause, a call), so an expired item leaves GET /queue and is
+        counted when it expires, not when the hold lifts. Same deque edit under the Queue's own mutex as
+        _coalesce_source (see there for why that is safe)."""
+        now = time.time() if now is None else now
+        gone = []
+        with self._tts_queue.mutex:
+            q = self._tts_queue.queue
+            if not any(i.expires_at is not None and now >= i.expires_at for i in q):
+                return []
+            keep = deque()
+            for item in q:
+                if item.expires_at is not None and now >= item.expires_at:
+                    gone.append(item)
+                else:
+                    keep.append(item)
+            q.clear()
+            q.extend(keep)
+        for item in gone:
+            self._expire_item(item, now)
+        return [i.id for i in gone]
 
     def _drain_tts_queue(self):
         """Remove all pending speech-queue items. Returns the count cleared."""
@@ -4571,10 +4653,18 @@ class GnomeSpeaksService:
             # Wait until clear BEFORE dequeuing, so held items stay visible
             # in GET /queue and remain drainable by /stop during user speech.
             while self._queue_hold_reason() is not None:
+                self._drop_expired_queued()   # a held item that expires is dropped now, never played later
                 time.sleep(0.2)
             try:
                 item = self._tts_queue.get(timeout=0.2)
             except queue.Empty:
+                continue
+            # Expiry (Flow 6960b195) before anything else: an item whose time has passed is never played, whatever
+            # held it. Checked at every dequeue, so an item handed back by a failed claim (below) is checked again.
+            # It only ever drops: no output, voice or device choice is changed by it.
+            now = time.time()
+            if item.expires_at is not None and now >= item.expires_at:
+                self._expire_item(item, now)
                 continue
             # Master switch: an item that reaches the head of the queue while
             # the extension is off is dropped, not held -- holding would burst
@@ -7409,6 +7499,19 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
                 400, "'coalesce'/'kind' requires a 'source' key")
             return
 
+        # Expiry (Flow 6960b195): validated like every other field, dry run included. An utterance already past its
+        # expiry is refused here (410) and counted; it is never queued. A dry run counts nothing.
+        expires_at, bad = _parse_speak_expiry(body, time.time())
+        if bad:
+            self._send_error_json(400, bad)
+            return
+        if expires_at is not None and time.time() >= expires_at:
+            if not dry:
+                svc._count_expired()
+                log.info("Speech queue: POST /speak refused -- already expired (source %r)", source)
+            self._send_error_json(410, "already expired: not queued, not played")
+            return
+
         if dry:
             # Preview (gnome-speaks#203): the same validation and refusals (400/503/429) as the real request, then
             # what it WOULD do. Nothing is enqueued, flushed, cut or coalesced, and nothing is written or created
@@ -7492,7 +7595,7 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
         try:
             item_id, position, dropped = svc.enqueue_speech(
                 text, voice=voice, quality=quality, output_file=output_file,
-                source=source, coalesce=coalesce)
+                source=source, coalesce=coalesce, expires_at=expires_at)
         except queue.Full:
             self._send_error_json(429, "queue full")
             return
@@ -7503,6 +7606,8 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
                 "position": position, "state": state_str}
         if output_file is not None:
             resp["output_file"] = output_file
+        if expires_at is not None:
+            resp["expires_at"] = expires_at
         if flushed is not None:
             resp["flushed"] = flushed
         if held is not None:
@@ -7632,15 +7737,20 @@ class SpeechHTTPHandler(http.server.BaseHTTPRequestHandler):
         current = None
         if cur is not None:
             current = {"id": cur.id, "text": cur.text[:80], "voice": cur.voice,
-                       "source": cur.source, "enqueued_at": cur.enqueued_at}
+                       "source": cur.source, "enqueued_at": cur.enqueued_at,
+                       "expires_at": cur.expires_at}
         with svc._tts_queue.mutex:
             items = list(svc._tts_queue.queue)
         pending = [{"id": i.id, "text": i.text[:80], "voice": i.voice,
-                    "source": i.source, "enqueued_at": i.enqueued_at}
+                    "source": i.source, "enqueued_at": i.enqueued_at,
+                    "expires_at": i.expires_at}
                    for i in items]
+        with svc._expired_lock:
+            expired = svc._expired_count
         self._send_json({"current": current, "pending": pending,
                          "depth": len(pending),
-                         "recent": list(svc._queue_recent)})
+                         "recent": list(svc._queue_recent),
+                         "expired": expired})
 
     def _handle_chronicle(self):
         """GET /chronicle?limit=20&q=text&kind=you|spoken — newest last.

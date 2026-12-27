@@ -76,7 +76,9 @@ journalctl --user -u gnome-speaks.service -f    # live logs
 
 HTTP REST API on `localhost:7710`: `POST /speak` (queues FIFO; `interrupt:true`
 flushes; `source` + `coalesce`/`kind:"progress"` drops that source's own
-unspoken backlog so agents never narrate stale status), `/skip` (optional
+unspoken backlog so agents never narrate stale status; `expires_at`/`expires_in` drop a
+still-waiting item once its time passes, counted, never played: Flow 6960b195,
+`tests/repros/speak-expiry`), `/skip` (optional
 `{"id":N}` scopes it to that item), `/stop` (drains queue), `/pause`,
 `/resume`, `/cast` (text seam into the spellbook — same matcher/executor as spoken
 casts, but admitted like `/speak` (JP, 2026-10-04): master switch, call mute, quiet
@@ -87,7 +89,7 @@ HTTP, `{"text", "listen": {"seconds", "silence_timeout"}, "source"}` → `{"hear
 while another Talk runs; waits for the queue to play out and claims idle→speaking, never
 `stop()`s; still Azure full-duplex only, `tests/repros/http-talk`), `GET /status` (carries
 `extension`, see the master-switch gotcha), `/queue` (pending + `source` +
-per-item outcomes: done/canceled/interrupted/error/suppressed),
+per-item outcomes: done/canceled/expired/interrupted/error/suppressed, and the `expired` count),
 `/voices`, `/chronicle` (`?limit&q&kind=you|spoken`, oldest-first),
 `/api/version` (realm-sigil contract, no `host`). **Admission** (#186 phase 1,
 `_admission_refusal()`, before every handler incl. OPTIONS): Host must be a loopback
