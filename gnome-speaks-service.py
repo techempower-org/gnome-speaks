@@ -1682,7 +1682,7 @@ def _call_ignored(binary, name, pid):
     return bool(pid) and (pid == os.getpid() or _pid_in_own_unit(pid))
 
 
-def _speech_ready(need_azure=False):
+def _speech_ready():
     """Can the service speak or listen right now? None = yes, else the words
     for what is actually missing.
 
@@ -1693,16 +1693,12 @@ def _speech_ready(need_azure=False):
     front door has to agree with the routing wyoming.skip_azure() applies
     downstream, or a complete offline install is refused at the door.
 
-    need_azure=True is for the one caller that still has no local path: the
-    agent talk seam (HTTP), which streams Azure both ways. The D-Bus Talk() has
-    one since #195 (speech_tts.talk_fullduplex speaks through Wyoming then
-    listens when wyoming.skip_azure()).
+    Talk (D-Bus and POST /talk, one worker) is no exception since #195:
+    speech_tts.talk_fullduplex speaks through Wyoming then listens when
+    wyoming.skip_azure(), so the plain verdict applies to it too.
     """
     if CONFIG.get("key"):
         return None
-    if need_azure:
-        return ("Azure Speech key not configured (Talk is full-duplex Azure "
-                "and has no local speech path)")
     if not wyoming_mod.enabled():
         return ("Azure Speech key not configured and no local speech server "
                 "(wyoming_host) set")
@@ -5571,7 +5567,8 @@ class GnomeSpeaksService:
         stall every panic stop for that long.
         """
         t0 = time.monotonic()
-        missing = _speech_ready(need_azure=True) or self._agent_seam_refusal()
+        # Same worker as D-Bus Talk, so the same local route (#195).
+        missing = _speech_ready() or self._agent_seam_refusal()
         if missing:
             return 503, {"ok": False, "error": missing}
         if not self._talk_seam_lock.acquire(blocking=False):

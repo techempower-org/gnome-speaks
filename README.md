@@ -279,8 +279,9 @@ settings — Preferences → Wake & Spells → Offline Server → **Server Addre
 with a message naming `wyoming_host`.
 
 A **keyless install** is supported: with `speech_backend: "local"` and a Server Address, no
-Azure key is needed for dictation, readback, spells or the wake word. The one exception is
-the [Talk](#talk-mode-d-bus-api) D-Bus API, which is full-duplex Azure and has no local path.
+Azure key is needed for dictation, readback, spells, the wake word or the
+[Talk](#talk-mode-d-bus-api) API (D-Bus and `POST /talk`): on the local route Talk speaks
+through the local server, then listens (half-duplex), instead of full-duplex Azure.
 
 You can always see which route is live: `GET /status` carries a `speech` object —
 
