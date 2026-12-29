@@ -21,6 +21,8 @@ Both at once, a bool, a non-finite number or an ISO time without an offset -> 40
   X6  enqueue_speech(expires_at=) is the seam the spell/HTTP paths share: an expired one queued in-process is
       dropped at dequeue, never played
   X7  no hold: an item that expires while 4 others play ahead of it is dropped at dequeue
+  X8  after X7 the service is idle again: the last played item suppressed idle (X7's item was still queued), and
+      dropping that item at dequeue must not leave the empty service "speaking" (CodeRabbit on #220)
 
 A tree without the field reports FAILING (the item plays late). exit 0/1.
 """
@@ -99,7 +101,8 @@ def main():
     bad = [{"expires_at": time.time() + 60, "expires_in": 60},
            {"expires_in": 0}, {"expires_in": -1}, {"expires_in": True}, {"expires_in": "5"},
            {"expires_in": 86401}, {"expires_in": float("nan")},
-           {"expires_at": "soon"}, {"expires_at": "2026-12-27T08:30:00"}, {"expires_at": True}]
+           {"expires_at": "soon"}, {"expires_at": "2026-12-27T08:30:00"}, {"expires_at": True},
+           {"expires_in": 10 ** 400}, {"expires_at": 10 ** 400}]   # too big for a float: 400, never a 500
     codes = []
     for extra in bad:
         body = {"text": "Bad expiry", "source": "repro", **extra}
@@ -148,9 +151,10 @@ def main():
         s1, o1 = req("POST", "/speak", {"text": "Paused alarm", "source": "repro", "expires_at": soon})
         a = o1.get("id")
         check("X4", s1 == 200, f"ISO expiry with offset accepted ({s1} {o1})")
-        wait_for(lambda: a not in pending_ids(), 3.0)
+        gone_paused = wait_for(lambda: a not in pending_ids(), 3.0)
     finally:
         mod.state._pause_event.clear()
+    check("X4", gone_paused, "the expired item left the queue WHILE the pause lasted (the hold sweep, not the dequeue)")
     time.sleep(0.6)
     check("X4", recent(svc, a) == "expired" and not started(events, "Paused") and expired_count() == 3,
           f"paused item expired, not played (outcome {recent(svc, a)!r}, count {expired_count()!r})")
@@ -195,6 +199,10 @@ def main():
           and expired_count() == 5,
           f"expired while 4 items played ahead: dropped at dequeue (outcome {recent(svc, a)!r}, "
           f"count {expired_count()!r})")
+    # X8: the last item played with idle suppressed (one was still queued); that one then expired at dequeue. The
+    # service must come back to idle, or start_listening() answers "busy (speaking)" with nothing left to say.
+    check("X8", wait_for(lambda: svc.current_state == "idle", 2.0),
+          f"idle again after the queue's last item expired at dequeue (state {svc.current_state!r})")
 
     srv.shutdown()
     if FAILS:
