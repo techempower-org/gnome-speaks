@@ -1,0 +1,2 @@
+# speak-expiry (Sen 2026-12-27, Flow 6960b195): an expired queued utterance is dropped and counted, never played.
+expiry: repro_speak_expiry.py

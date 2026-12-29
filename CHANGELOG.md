@@ -5,6 +5,14 @@ annotated tags (`git tag -n5`).
 
 ## Unreleased
 
+### Added
+
+- `POST /speak` takes an expiry: `expires_at` (unix seconds, or ISO 8601 with an offset) or
+  `expires_in` (seconds). A dictation, a pause or a call can hold the queue; an item still
+  waiting when its time passes is dropped and counted (`GET /queue` `expired`, outcome
+  `expired`), never played late. One already past is refused with `410`. Items without an
+  expiry behave as before (Flow 6960b195, `tests/repros/speak-expiry`).
+
 ### Tests
 
 - `tests/repros/run_all.sh` checks first that it can import the speech-to-cli engine and
