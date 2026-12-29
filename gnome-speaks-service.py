@@ -2611,6 +2611,11 @@ class GnomeSpeaksService:
     def __init__(self):
         self._state = "idle"
         self._state_lock = threading.Lock()
+        # Every claim on 'speaking' bumps this under _state_lock (see _set_state_if), and the claiming thread keeps
+        # the number it got in _claim_local. A hand-back to idle fenced on it (fence=) cannot undo a newer claim:
+        # speak() and talk() set 'speaking' BEFORE they publish _speak_token, so the token alone has a gap.
+        self._speaking_gen = 0
+        self._claim_local = threading.local()
 
         # Per-operation cancellation. The registry owns the verdicts; the
         # process-global state._cancel_event stays the wire (see CancelToken).
@@ -2919,8 +2924,11 @@ class GnomeSpeaksService:
         """
         self._set_state_if(new_state)
 
-    def _set_state_if(self, new_state, expected=None):
+    def _set_state_if(self, new_state, expected=None, fence=None):
         """Compare-and-set state. Returns True if the state is new_state on exit.
+
+        fence: a claim number from _speaking_claim(); the transition happens only while no newer claim on
+        'speaking' has been made (checked under the same lock as the write).
 
         expected: states the transition may start from; None = any (plain
         _set_state). With it, the read and the write are ONE step under
@@ -2934,10 +2942,16 @@ class GnomeSpeaksService:
         first wins; the other sees a non-idle state and holds back.
         """
         with self._state_lock:
+            if fence is not None and self._speaking_gen != fence:
+                return False
             if self._state == new_state:
+                if new_state == "speaking":
+                    self._bump_speaking_claim()     # a re-claim is a claim: speak() over a queue item
                 return True
             if expected is not None and self._state not in expected:
                 return False
+            if new_state == "speaking":
+                self._bump_speaking_claim()
             allowed = self._VALID_TRANSITIONS.get(self._state, set())
             if new_state not in allowed:
                 log.warning("Unexpected transition %s -> %s (forcing)", self._state, new_state)
@@ -2958,6 +2972,15 @@ class GnomeSpeaksService:
                 log.debug("Injector end() failed", exc_info=True)
         self._reset_inactivity_timer()
         return True
+
+    def _bump_speaking_claim(self):
+        """Caller holds _state_lock."""
+        self._speaking_gen += 1
+        self._claim_local.gen = self._speaking_gen
+
+    def _speaking_claim(self):
+        """The number of this thread's latest claim on 'speaking' (None if it never claimed)."""
+        return getattr(self._claim_local, "gen", None)
 
     def _emit_state_changed(self, state_str):
         if self._connection is not None:
@@ -4568,15 +4591,19 @@ class GnomeSpeaksService:
         log.info("Speech queue: item %d expired %.1f s ago (source %r) -- dropped, not played",
                  item.id, now - item.expires_at, item.source)
 
-    def _idle_after_drop(self, last_token):
+    def _idle_after_drop(self, last_token, last_claim):
         """The last item this dispatcher played ran with suppress_idle (another was queued) and kept the state at
-        'speaking' for it. When that next item is dropped instead (expired, or suppressed by the master switch) and
-        the queue is now empty, nothing will ever end the 'speaking': start_listening() would answer "busy
-        (speaking)" with nothing left to say (CodeRabbit on #220). Hand idle back, but only while no newer worker
-        owns the wire (its token would differ) and only from 'speaking' (a listening or thinking state is not ours)."""
-        if last_token is None or not self._tts_queue.empty() or self._speak_token is not last_token:
+        'speaking' for it. When that next item is dropped instead (expired at dequeue or in the hold-time sweep, or
+        suppressed by the master switch) and the queue is now empty, nothing will ever end the 'speaking':
+        start_listening() would answer "busy (speaking)" with nothing left to say (CodeRabbit on #220). Hand idle
+        back, but only from 'speaking' (a listening or thinking state is not ours) and only while that 'speaking'
+        is still this dispatcher's claim: the fence is checked under _state_lock with the write, because a newer
+        speak()/talk() sets 'speaking' before it publishes its token (CodeRabbit r2 on #220)."""
+        if last_token is None or last_claim is None or not self._tts_queue.empty():
             return
-        self._set_state_if("idle", expected=("speaking",))
+        if self._speak_token is not last_token:
+            return
+        self._set_state_if("idle", expected=("speaking",), fence=last_claim)
 
     def _drop_expired_queued(self, now=None):
         """Drop every waiting item whose expiry has passed (Flow 6960b195). Returns the dropped ids.
@@ -4669,11 +4696,13 @@ class GnomeSpeaksService:
         idle flap is suppressed via suppress_idle to avoid badge flicker).
         """
         last_token = None   # the token of the last item this thread played (see _idle_after_drop)
+        last_claim = None   # this thread's claim on 'speaking' for that item (the hand-back's fence)
         while True:
             # Wait until clear BEFORE dequeuing, so held items stay visible
             # in GET /queue and remain drainable by /stop during user speech.
             while self._queue_hold_reason() is not None:
-                self._drop_expired_queued()   # a held item that expires is dropped now, never played later
+                if self._drop_expired_queued():   # a held item that expires is dropped now, never played later
+                    self._idle_after_drop(last_token, last_claim)
                 time.sleep(0.2)
             try:
                 item = self._tts_queue.get(timeout=0.2)
@@ -4685,7 +4714,7 @@ class GnomeSpeaksService:
             now = time.time()
             if item.expires_at is not None and now >= item.expires_at:
                 self._expire_item(item, now)
-                self._idle_after_drop(last_token)
+                self._idle_after_drop(last_token, last_claim)
                 continue
             # Master switch: an item that reaches the head of the queue while
             # the extension is off is dropped, not held -- holding would burst
@@ -4695,7 +4724,7 @@ class GnomeSpeaksService:
                 log.info("Speech queue: item %d suppressed — %s", item.id, blocked)
                 self._queue_recent.append({"id": item.id,
                                            "outcome": "suppressed"})
-                self._idle_after_drop(last_token)
+                self._idle_after_drop(last_token, last_claim)
                 continue
             # Issue the cancel token BEFORE publishing the claim, so the token
             # and _queue_current become visible to /skip in the same critical
@@ -4776,6 +4805,7 @@ class GnomeSpeaksService:
                 # paths where it never ran (a raise in _chronicle_append or
                 # _set_state) so a token can never leak into the live set.
                 self._cancels.retire(token)
+                last_claim = self._speaking_claim()   # read after the worker: its own claim counts
                 with self._queue_current_lock:
                     self._queue_current = None
                     self._queue_token = None
