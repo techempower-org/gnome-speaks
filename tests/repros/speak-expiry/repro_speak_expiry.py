@@ -23,6 +23,9 @@ Both at once, a bool, a non-finite number or an ISO time without an offset -> 40
   X7  no hold: an item that expires while 4 others play ahead of it is dropped at dequeue
   X8  after X7 the service is idle again: the last played item suppressed idle (X7's item was still queued), and
       dropping that item at dequeue must not leave the empty service "speaking" (CodeRabbit on #220)
+  X9  the same when the HOLD-TIME sweep drops that last item: idle comes back (CodeRabbit r2 on #220)
+  X10 a newer owner that claimed "speaking" but has not published its token yet keeps "speaking": the hand-back
+      is fenced by the claim, not by the token alone (CodeRabbit r2 on #220)
 
 A tree without the field reports FAILING (the item plays late). exit 0/1.
 """
@@ -203,6 +206,41 @@ def main():
     # service must come back to idle, or start_listening() answers "busy (speaking)" with nothing left to say.
     check("X8", wait_for(lambda: svc.current_state == "idle", 2.0),
           f"idle again after the queue's last item expired at dequeue (state {svc.current_state!r})")
+
+    # ---- X9 / X10 the hold-time sweep empties the queue after a suppressed-idle play (CodeRabbit r2 on #220) ----
+    def suppressed_then_held(word, expires_in=0.6):
+        """A plays with B queued (so A keeps 'speaking'); a hold lands while A plays, so B waits in the hold loop
+        and expires there. Returns B's id once A is done and the hold is on."""
+        wait_for(lambda: svc.current_state == "idle" and svc._tts_queue.qsize() == 0, 3.0)
+        svc._hold_user_speech()          # both queued before A is dequeued, so A sees B waiting (suppress_idle)
+        req("POST", "/speak", {"text": f"{word}A line", "source": f"{word}a"})
+        b = req("POST", "/speak", {"text": f"{word}B alarm", "source": f"{word}b", "expires_in": expires_in})[1].get("id")
+        svc._release_user_speech()
+        wait_for(lambda: started(events, f"{word}A"), 2.0)
+        svc._hold_user_speech()          # lands while A plays: B now waits in the hold loop
+        wait_for(lambda: svc._queue_current is None, 2.0)
+        return b
+
+    b = suppressed_then_held("Sweep")
+    control = recent(svc, b) is None and svc.current_state == "speaking"   # A kept 'speaking' for B
+    expired = wait_for(lambda: recent(svc, b) == "expired", 3.0)
+    idle = wait_for(lambda: svc.current_state == "idle", 2.0)
+    check("X9", control, f"control: A finished with B still queued and kept 'speaking' (state {svc.current_state!r})")
+    check("X9", expired and idle and not started(events, "SweepB"),
+          f"the hold sweep dropped the last queued item and handed idle back (outcome {recent(svc, b)!r}, "
+          f"state {svc.current_state!r})")
+    svc._release_user_speech()
+
+    # X10: the same, but a newer owner has claimed 'speaking' and not yet published its token (speak() and talk()
+    # set the state first, the token after). The hand-back must not turn that new claim into idle.
+    b = suppressed_then_held("Fence")
+    svc._set_state("speaking")          # a newer owner's claim; its token is not published yet
+    wait_for(lambda: recent(svc, b) == "expired", 3.0)
+    time.sleep(0.5)                     # the hold loop runs every 0.2 s: give a wrong hand-back time to land
+    check("X10", recent(svc, b) == "expired" and svc.current_state == "speaking",
+          f"a newer claim on 'speaking' survives the hand-back (state {svc.current_state!r})")
+    svc._set_state("idle")
+    svc._release_user_speech()
 
     srv.shutdown()
     if FAILS:
