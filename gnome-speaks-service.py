@@ -2319,6 +2319,15 @@ class TTSQueueItem:
     expires_at: float | None = None  # unix time; past it the item is dropped, never played
 
 
+def _finite(v):
+    """True for a number that is a finite float. JSON allows an int of any size (10**400): math.isfinite() raises
+    OverflowError on one, and the handler would answer 500 where a bad expiry is a 400 (CodeRabbit on #220)."""
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def _parse_speak_expiry(body, now):
     """POST /speak's expiry (Flow 6960b195) -> (expires_at unix seconds or None, error words or None).
 
@@ -2332,7 +2341,7 @@ def _parse_speak_expiry(body, now):
         return None, "give 'expires_at' or 'expires_in', not both"
     if has_in:
         v = body["expires_in"]
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not _finite(v):
             return None, "'expires_in' must be a number of seconds"
         if not 0 < v <= SPEAK_EXPIRY_MAX_SECONDS:
             return None, f"'expires_in' must be in (0, {SPEAK_EXPIRY_MAX_SECONDS}] seconds"
@@ -2341,7 +2350,7 @@ def _parse_speak_expiry(body, now):
     if isinstance(v, bool):
         return None, "'expires_at' must be unix seconds or ISO 8601 with an offset"
     if isinstance(v, (int, float)):
-        if not math.isfinite(v):
+        if not _finite(v):
             return None, "'expires_at' must be a finite number"
         return float(v), None
     if isinstance(v, str):
@@ -4559,6 +4568,16 @@ class GnomeSpeaksService:
         log.info("Speech queue: item %d expired %.1f s ago (source %r) -- dropped, not played",
                  item.id, now - item.expires_at, item.source)
 
+    def _idle_after_drop(self, last_token):
+        """The last item this dispatcher played ran with suppress_idle (another was queued) and kept the state at
+        'speaking' for it. When that next item is dropped instead (expired, or suppressed by the master switch) and
+        the queue is now empty, nothing will ever end the 'speaking': start_listening() would answer "busy
+        (speaking)" with nothing left to say (CodeRabbit on #220). Hand idle back, but only while no newer worker
+        owns the wire (its token would differ) and only from 'speaking' (a listening or thinking state is not ours)."""
+        if last_token is None or not self._tts_queue.empty() or self._speak_token is not last_token:
+            return
+        self._set_state_if("idle", expected=("speaking",))
+
     def _drop_expired_queued(self, now=None):
         """Drop every waiting item whose expiry has passed (Flow 6960b195). Returns the dropped ids.
 
@@ -4649,6 +4668,7 @@ class GnomeSpeaksService:
         'speaking' state between back-to-back items does NOT hold it (the
         idle flap is suppressed via suppress_idle to avoid badge flicker).
         """
+        last_token = None   # the token of the last item this thread played (see _idle_after_drop)
         while True:
             # Wait until clear BEFORE dequeuing, so held items stay visible
             # in GET /queue and remain drainable by /stop during user speech.
@@ -4665,6 +4685,7 @@ class GnomeSpeaksService:
             now = time.time()
             if item.expires_at is not None and now >= item.expires_at:
                 self._expire_item(item, now)
+                self._idle_after_drop(last_token)
                 continue
             # Master switch: an item that reaches the head of the queue while
             # the extension is off is dropped, not held -- holding would burst
@@ -4674,6 +4695,7 @@ class GnomeSpeaksService:
                 log.info("Speech queue: item %d suppressed — %s", item.id, blocked)
                 self._queue_recent.append({"id": item.id,
                                            "outcome": "suppressed"})
+                self._idle_after_drop(last_token)
                 continue
             # Issue the cancel token BEFORE publishing the claim, so the token
             # and _queue_current become visible to /skip in the same critical
@@ -4730,6 +4752,7 @@ class GnomeSpeaksService:
                 # State was claimed with the item, above.
                 # One object is both the playback claim and the cancel verdict.
                 self._speak_token = token
+                last_token = token
                 has_next = not self._tts_queue.empty()
                 _chronicle_append("spoken", item.text, voice=item.voice,
                                   source=item.source or "queue")
