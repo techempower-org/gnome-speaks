@@ -5,4 +5,5 @@ repro_d_mic_disconnect.py
 repro_e_interrupt_vs_dictation.py
 repro_f_interrupt_race.py
 repro_g_gate_vs_listen.py
+repro_h_rule_d_live.py
 verify_cancel_invariants.py
